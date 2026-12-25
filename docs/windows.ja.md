@@ -114,6 +114,7 @@ se-env init       # Windows Hello の鍵を作る（最初の1回だけ。Window
 
 - ホームは常に `se-env.exe` の1つ上のディレクトリです。`%LOCALAPPDATA%` の下なら、ACL は最初から自分、SYSTEM、Administrators だけです。ビルドしたディレクトリをそのままホームにはしないでください（8章）。
 - `se_env_win.dll` は必ず `se-env.exe` と同じディレクトリに置いてください。
+- SSH ホスト・sshm・MCP サーバーを使うときは、一度 `se-env host setup` を実行してください。`bin\se-env-askpass.exe`（se-env.exe のハードリンクかコピー）と `shim\ssh.exe` を作り、新しい se-env.exe を入れた後は置き換えます（`se-env sshm` も同じ）。[ssh.ja.md](ssh.ja.md) 8章を参照してください。この部分は実機ではまだ試していません。
 - メッセージの言語は、`SE_ENV_LANG`・`LC_ALL`・`LC_MESSAGES`・`LANG` がなければ、Windows のユーザーのロケールに従います。
 
 ## 5. 鍵（Windows Hello）
@@ -167,6 +168,7 @@ pub     = 鍵の公開部分（BCRYPT_RSAPUBLIC_BLOB）
 
 - プラグインがこの文を使うのは、親プロセスがプラグインと同じディレクトリの `se-env.exe` のときだけです。実行ファイルの実際のパスと、親が自分より先に起動したことを確かめます。そうでないときは「se-env から起動されていない」という文を出します。
 - 文とは別に、Windows が要求元のアプリ名を表示します。se-env からの要求なら `age-plugin-winhello` です。
+- `se-env session extend` では、セッションの `se-env session` のプロセス自身がプラグインを起動し、文を作ります（[design.ja.md](design.ja.md) の5章）。このときプラグインの親はそのプロセスです。ほかの要求と同じく、プラグインはダイアログをそのとき前面にあるウィンドウに結び付けます。
 - 同じユーザーのほかのプログラムもこの鍵で復号を求め、好きな文を出せます（偽の「se-env: get work/TOKEN」がそのまま出ることを実機で確かめました）。ただし、確認そのものは省けません。ダイアログの文だけを信用せず、自分が今その操作をしたかどうかで判断してください。
 - 顔認証は、ダイアログが出た瞬間に自動で承認することがあります。心当たりのない要求を見てから拒否したいなら、PIN か指紋を使ってください。
 

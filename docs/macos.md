@@ -99,6 +99,7 @@ se-env init        # create the Secure Enclave key (first install only)
 ```
 
 - The home is always the directory above `bin/se-env`, with symlinks resolved. If you move it later, only the symlink needs updating.
+- For SSH hosts, sshm and the MCP server, run `se-env host setup` once after installing (and again after moving the home). It creates `bin/se-env-askpass` and `shim/ssh` as symlinks to se-env; see [ssh.md](ssh.md).
 - Keep the home path at 77 characters or fewer. Sessions create a socket inside it, and macOS limits socket paths to 104 bytes. With a longer path, se-env refuses to start a session.
 
 ### Shell setup (optional)
@@ -184,12 +185,23 @@ After approval: every program started from Claude can use this session without T
 - The first line ("“age-plugin-se” is trying to …") is written by macOS and follows the macOS language setting.
 - "Requested by" shows the application bundle name for a program inside one, otherwise the name the program was started as.
 - The plugin uses the text only when its parent process is the `se-env` in its own directory (it compares the executables' real paths with `proc_pidpath`). A program that starts the plugin directly gets macOS's default dialog.
+- For `se-env session extend`, the session's own `se-env session` process starts the plugin and writes the text ([design.md](design.md) §5). "Requested by" then ends with the process that asked, by the name it was started as (`se-env` here; a request written by another program shows that program), after the processes that led to it (the first `se-env` is the session):
+
+  ```text
+  “age-plugin-se” is trying to use the se-env key:
+  Requested by: Ghostty › login › zsh › se-env › claude › zsh › se-env
+  Target: the session of claude (PID 4242)
+  Action: move its expiry from 15:30 to 17:30 (se-env session extend)
+  After approval: until 17:30, programs in the session can use the profiles work without Touch ID (a profile not yet cached asks once)
+  ```
+
+- With an unpatched age-plugin-se (for example a packaged one), the extend prompt shows only macOS's default text, like every other prompt, so it cannot be told apart from a decryption prompt.
 
 ## 8. Files and permissions
 
 - Every file is created with `umask 077` (readable and writable by the owner only).
 - Before handling a secret, se-env checks that the home, `bin/`, the program, the plugin, `identity.txt`, `vault/` and `run/` are owned by you (or root) and not writable by group or others, and stops otherwise.
-- Session sockets have mode 0600, and `run/` has mode 0700.
+- Session sockets have mode 0600, and `run/` has mode 0700. So do the sockets of `se-env ssh` (`run/*.ask`, `run/*.agt`).
 - Dialogs (hidden input, confirmation, the tampering alert) always use `/usr/bin/osascript`, never looked up on `PATH`.
 
 ## 9. Recognising session members

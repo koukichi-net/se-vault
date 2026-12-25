@@ -274,7 +274,7 @@ func (a *app) cmdUnlock(args []string) error {
 	}
 	cleanInfo(rs.Info)
 	fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_unlocked",
-		"Expires", time.Unix(rs.Info.Exp, 0).Format("15:04"), "Scope", a.scopeText(*rs.Info)))
+		"Expires", whenText(time.Unix(rs.Info.Exp, 0), time.Now()), "Scope", a.scopeText(*rs.Info)))
 	return nil
 }
 
@@ -485,7 +485,9 @@ func (ag *agent) open(peer int, force bool) bool {
 	ag.flight = f
 	ag.mu.Unlock()
 
+	ag.extending.Lock() // after an extension that is asking now
 	f.ok = ag.fill(peer, force)
+	ag.extending.Unlock()
 
 	ag.mu.Lock()
 	ag.flight = nil
@@ -524,7 +526,9 @@ func (ag *agent) fill(peer int, force bool) bool {
 	ag.mu.Lock()
 	exp := ag.exp
 	if force || len(ag.entries) == 0 { // not when only a changed profile is read again
-		exp = time.Now().Add(ag.ttl).Round(0)
+		if e := time.Now().Add(ag.ttl).Round(0); e.After(exp) { // never shortens what `session extend` gave
+			exp = e
+		}
 	}
 	ag.mu.Unlock()
 
@@ -534,7 +538,7 @@ func (ag *agent) fill(peer int, force bool) bool {
 		return false
 	}
 	defer wipeOpened(got)
-	if !asked && force && !a.authPresenceText(text) { // nothing to decrypt: still the user's decision
+	if !asked && force && !ag.prove(text) { // nothing to decrypt: still the user's decision
 		return false
 	}
 	ag.mu.Lock()
@@ -564,7 +568,7 @@ func (ag *agent) fill(peer int, force bool) bool {
 // itself: the kernel's view of who asks, and this session's own settings.
 func (ag *agent) openText(peer int, names []string, exp time.Time) string {
 	a := ag.a
-	target := a.t.S("auth_target_session")
+	target := a.t.S("auth_target_unlock")
 	if len(names) > 0 {
 		target = a.t.S("auth_target_all", "Profile", strings.Join(names, ", "))
 	}
@@ -572,12 +576,8 @@ func (ag *agent) openText(peer int, names []string, exp time.Time) string {
 	if ag.app != nil {
 		who, action = ag.app.name(), a.t.S("auth_do_open_app", "App", ag.app.name(), "Path", showValue(ag.app.Path))
 	}
-	chain := processChain(peer)
-	if chain == "" {
-		chain = "?"
-	}
-	return a.reasonText(chain, target, action,
-		"\n"+a.t.S("auth_reason_open", "Who", who, "Expires", exp.Format("15:04")))
+	return a.reasonText(peerChain(peer), target, action,
+		"\n"+a.t.S("auth_reason_open", "Who", who, "Expires", whenText(exp, time.Now())))
 }
 
 // __app-agent <pid>      start the agent of an application, wait until it listens

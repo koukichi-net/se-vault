@@ -27,6 +27,7 @@ se-env exec work -- gh repo list          # user presence once; the secret is pa
 - Deleting always needs user presence, even inside a session.
 - Settings that are not secret (a URL, a user name) can be stored next to the secrets as public values. They are shown without user presence, and se-env stops and alerts you if their plaintext copy is changed behind its back.
 - It works with any tool: `exec` passes secrets as environment variables and `header` prints HTTP headers as JSON. [Examples](#using-se-env-with-other-tools-examples) show how to combine it with other tools, AI coding assistants included.
+- SSH hosts (passwords, private keys, addresses) can live in profiles too: `se-env ssh` logs in without ever putting a secret on disk, in an argument or in the environment, `se-env sshm` runs [sshm](https://github.com/Gu1llaum-3/sshm) through it, and `se-env ssh-mcp` lets an AI agent run commands on those hosts with your approval. See [docs/ssh.md](docs/ssh.md).
 - Messages are in English or Japanese, selected from `SE_ENV_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG`.
 - It is offline and small: a Go program that links the [age](https://github.com/FiloSottile/age) library, plus an age plugin for each OS. No network access at runtime.
 
@@ -91,13 +92,14 @@ Every one of these asks for user presence with the key, even inside a session: a
 ```sh
 se-env session --only work --ttl 30m -- <command>   # default TTL 30m (at most 24h); command defaults to your shell
 se-env cache                              # this session: expiry, scope, cached profiles
+se-env session extend 1h                  # inside the session: move its expiry later (user presence; at most 24h from now)
 se-env cache list                         # every running session on this PC
 se-env cache rm --current | --all | <ID>  # end sessions (user presence)
 se-env lock                               # drop this session's cache; the next use asks again
 se-env unlock                             # open an expired session again, or extend it (user presence once)
 ```
 
-Inside a session, the first decryption of each allowed profile asks for user presence, and later ones are answered from memory until the session ends or expires. The `se-env session` process keeps the decrypted profiles in its own memory, like ssh-agent: nothing is written to disk, no key is put in the environment, and it answers only processes that were started under `<command>` (how this is decided differs by OS; see the OS documents). It also enforces the TTL and `--only` itself, so a program inside the session cannot extend them.
+Inside a session, the first decryption of each allowed profile asks for user presence, and later ones are answered from memory until the session ends or expires. The `se-env session` process keeps the decrypted profiles in its own memory, like ssh-agent: nothing is written to disk, no key is put in the environment, and it answers only processes that were started under `<command>` (how this is decided differs by OS; see the OS documents). It also enforces the TTL and `--only` itself, so a program inside the session cannot widen `--only`, and cannot extend the TTL without you: `se-env session extend` is decided by the `se-env session` process, which asks for user presence itself. An expired session cannot be extended, but it can be opened again:
 
 When the TTL passes, `<command>` keeps running and every decryption asks again. `se-env unlock`, run inside the session, opens it for another TTL: you are asked once, and every profile it held is back. Nothing has to be restarted. A program can run `unlock` too, but only your approval opens the session.
 
@@ -198,6 +200,21 @@ On Windows, give the full path of se-env.exe as `command`, such as `C:\\Users\\<
 
 Use `--name` and `--prefix` for other header formats, for example `se-env header work API_TOKEN --name X-Api-Key --prefix ''`.
 
+### SSH hosts, sshm and AI agents
+
+Register a host once; its address, user, password or key stay in the profile:
+
+```sh
+se-env set noc NOC_PASS                                   # a password shared by many hosts
+se-env host add noc core-rt01 --host 10.0.0.1 --user netops --pass-key NOC_PASS
+se-env host setup                                         # once: helpers and an Include line for ~/.ssh/config
+se-env ssh core-rt01                                      # user presence, then you are logged in
+se-env sshm                                               # sshm, with every ssh going through se-env
+claude mcp add se-env-ssh -- ~/.local/bin/se-env ssh-mcp  # an MCP server: the AI runs commands, you approve each one
+```
+
+The password reaches ssh only through an askpass helper that answers the one ssh se-env started, and a key only through an agent for that ssh. How it works, the MCP tools and what it does not protect are in [docs/ssh.md](docs/ssh.md).
+
 ## Security notes
 
 - Losing the key means losing access to the vault (losing or erasing the PC; on Windows also removing the Hello PIN or clearing the TPM). This is by design: there is no recovery key. Keep the ability to reissue your API keys.
@@ -222,6 +239,9 @@ Use `--name` and `--prefix` for other header formats, for example `se-env header
   vault/.<id>.bundle       lets an application open its profiles with one approval (encrypted, macOS)
   apps.json                registered applications (macOS)
   run/<id>.sock            socket of a running session (no secrets on disk)
+  run/<id>.ask, <id>.agt   sockets of a running `se-env ssh` (askpass broker, key agent)
+  ssh/config               ssh config of the registered SSH hosts (generated, hints only)
+  bin/se-env-askpass       askpass helper; shim/ssh: ssh for sshm (both se-env; created by host setup)
 ```
 
 Repository layout: `cmd/se-env/` (Go source, tests and `locales/`), `win/` (Rust source for Windows), `completions/`, `docs/`. `bin/`, keys and vault files are listed in `.gitignore`.

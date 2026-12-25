@@ -35,7 +35,8 @@ se-env {{.Version}} — Secure Enclave（Touch ID）で保護したAPIキーを�
   get <profile> <KEY>           値を標準出力へ（Touch ID）
                                 ※ 出力が記録される場所（ログやチャットの履歴など）では使わない
   exec <profile> -- <cmd...>    プロファイルのキーを環境変数にして cmd を実行（Touch ID 1回）
-                                値は cmd の子プロセスにだけ渡り、シェルには残りません
+                                値は cmd の子プロセスにだけ渡り、シェルには残りません。SSHPASS_* と
+                                SSHKEY_*（host add が作る SSH の秘密情報）は渡しません
                                 例: se-env exec work -- gh repo list
   header <profile> <KEY> [--name <Header>] [--prefix <text>]
                                 HTTPヘッダーを JSON で出力（Touch ID）。既定は
@@ -70,6 +71,8 @@ se-env {{.Version}} — Secure Enclave（Touch ID）で保護したAPIキーを�
                                   --only  キャッシュを許すプロファイル（それ以外は毎回 Touch ID）
                                 例: se-env session --only work -- zsh
   session status                cache と同じ（今のセッションの情報）
+  session extend <期間>         今のセッションの期限を <期間> だけ延ばす（例: 1h）。Touch ID が必要。
+                                延ばせるのは今から最長 24h まで。セッションの中でだけ使える
   lock                          今のセッションのキャッシュを消す（次の利用で再び Touch ID）
   unlock                        期限が切れたセッションを再開、または延長する（Touch ID 1回）。
                                 動いているコマンドを起動し直す必要はない
@@ -107,6 +110,33 @@ se-env {{.Version}} — Secure Enclave（Touch ID）で保護したAPIキーを�
   cache rm --all                すべてのセッションを終了する（Touch ID 必須）
                                 終了したセッションでは、そのコマンドが終わるまで毎回 Touch ID になる
                                 （lock は今のセッションだけを、Touch ID なしで一時的に消す）
+
+SSH ホスト（ssh・sshm・AI エージェント用。詳しくは docs/ssh.ja.md）
+  host add <profile> <別名> --host <値|@KEY> [--user <値|@KEY>] [--port <値|@KEY>] [--jump <値|@KEY>]
+           [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <パス>]
+                                ホストを登録（既にあれば更新）。定義は公開値のキー SSHHOST_<ID> 1つで、
+                                各項目は @KEY でプロファイルのほかのキーを参照できる。
+                                --ask-pass はパスワードを伏せ字で入力して SSHPASS_<ID> に保存、
+                                --key-file は秘密鍵を SSHKEY_<ID> に保存（パスフレーズは1回だけ
+                                聞いて外す）。別名はプロファイルをまたいで一意
+                                例: se-env host add noc core-rt01 --host 10.0.0.1 --user @NOC_USER --pass-key NOC_PASS
+  host ls [<profile>] [--json]  ホスト一覧（Touch ID 不要。秘密のキーの値は表示しない）
+  host rm <profile> <別名>      ホストと、host add がそのために作った SSHPASS_/SSHKEY_ を削除
+                                （セッションの中でも必ず Touch ID）
+  host sync                     登録ホストの ssh 設定（<home>/ssh/config）を書き直す
+  host setup [--include | --no-include]
+                                初回のみ: 補助プログラム（bin/se-env-askpass、shim/ssh）を作り、
+                                ~/.ssh/config の先頭に <home>/ssh/config の Include 行を追加
+  ssh [<ssh のオプション>] <別名> [<コマンド>]
+                                登録ホストに ssh（Touch ID）。アドレスとポート（定義になければ 22）は
+                                必ず暗号化された正本から取る。ユーザーと踏み台も、定義にあれば正本から
+                                取り、なければ ssh の設定で決まることがある。パスワードは SSH_ASKPASS
+                                で、鍵はその ssh 専用のエージェントで ssh にだけ渡す。
+                                登録していないホストはふつうの ssh
+  sshm [<引数>]                 sshm が起動する ssh をすべて se-env ssh 経由にして sshm を起動
+  ssh-mcp [--only p1,p2]        AI エージェント用の MCP サーバー（stdio）。登録ホストの一覧・情報・
+                                疎通確認・コマンド実行。セッションの外では実行のたびに Touch ID
+                                例: claude mcp add se-env-ssh -- ~/.local/bin/se-env ssh-mcp
 
 セットアップ
   init                          Secure Enclave 鍵を作成（最初の1回だけ）
@@ -203,6 +233,15 @@ err_command_not_found = "コマンドが見つかりません: {{.Cmd}}"
 err_in_session = "すでに se-env のセッションの中にいます（se-env cache で確認）"
 err_invalid_ttl = "--ttl の値が正しくありません: {{.Value}}（例: 30m, 1h。最長 24h）"
 err_outside_session = "このシェルはセッション外です"
+err_invalid_duration = "期間の指定が正しくありません: {{.Value}}（例: 30m, 1h, 3h。最長 24h）"
+err_extend_not_member = "このプロセスはセッションに属していないと判定されました。期限は変えていません"
+err_extend_busy = "このセッションはすでに Touch ID を待っています。それが終わってからやり直してください"
+err_extend_denied = "本人確認に失敗したか、キャンセルされました。期限は変えていません"
+err_extend_expired = "セッションの期限はすでに切れているので、延長できません。再開するには: se-env unlock"
+err_extend_at_max = "セッションの期限はすでに {{.Expires}} です。期限は今から最長 24 時間なので、これ以上は延ばせません"
+err_extend_invalid = "セッションが要求を受け付けませんでした（期間が正しくありません）。期限は変えていません"
+err_extend_old_agent = "このセッションは古い se-env で開始されたため、延長できません。コマンドを終了して、セッションを開始し直してください"
+err_extend_refused = "セッションが延長を受け付けませんでした（{{.Value}}）。期限は変えていません"
 err_invalid_id = "ID が正しくありません: {{.ID}}"
 err_id_matches = "ID '{{.ID}}' に一致するセッションが {{.Count}} 件あります（se-env cache list で確認）"
 err_auth_failed_nothing = "本人確認に失敗しました。何も削除していません"
@@ -227,6 +266,7 @@ usage_rm = "使い方: se-env rm <profile> <KEY> [<KEY>...]  または  se-env r
 usage_rm_all = "使い方: se-env rm --all <profile>（--all のときはキー名を付けない）"
 usage_rm_profile = "使い方: se-env rm-profile [--force] <profile>"
 usage_cache = "使い方: se-env cache [info | list | rm <ID>... | rm --current | rm --all]"
+usage_session_extend = "使い方: se-env session extend <期間>（例: 1h。今から最長 24h まで）"
 usage_cache_rm = "使い方: se-env cache rm <ID>... | --current | --all（ID は se-env cache list で確認）"
 usage_destroy = "使い方: se-env destroy（オプションなし。必ず確認します）"
 usage_rekey = "使い方: se-env rekey   （オプションなし）"
@@ -271,6 +311,13 @@ auth_do_rm_profile = "中のキー {{.Count}} 個ごと削除する"
 auth_do_destroy = "完全に削除する（se-env destroy）"
 auth_target_rekey = "プロファイル「{{.Profile}}」（古い鍵で）"
 auth_do_rekey = "新しい鍵で暗号化し直す（se-env rekey）"
+# session extend: セッションのプロセス自身がこのダイアログを出す。Value はいまの期限、
+# Expires は許可後の期限。
+auth_target_session = "{{.Cmd}} のセッション"
+auth_do_extend = "期限を {{.Value}} から {{.Expires}} に延ばす（se-env session extend）"
+auth_reason_extend = "許可後: {{.Expires}} まで、セッション内のプログラムは Touch ID なしで使える（対象: {{.Scope}}。まだ保持していないプロファイルは、最初の1回だけ Touch ID）"
+auth_extend_scope_all = "すべてのプロファイル"
+auth_extend_scope_only = "プロファイル {{.Profiles}}"
 # ---- 結果 ----
 msg_initialized = "初期化しました: {{.Home}}"
 msg_set = "保存しました: {{.Profile}}/{{.Key}}"
@@ -298,6 +345,8 @@ msg_no_profiles = "（プロファイルはまだありません: se-env set <pr
 msg_session_started = "セッションを開始しました（期限 {{.Expires}}、対象 {{.Scope}}）。キャッシュはメモリにだけ持ち、コマンドの終了とともに消えます"
 msg_no_session = "有効なセッションはありません"
 msg_locked = "セッションのキャッシュを消しました（次の利用で再び Touch ID）"
+msg_session_extended = "セッションの期限を延長しました（期限 {{.Expires}}、{{.Remaining}}）"
+msg_session_extended_capped = "セッションの期限を延長しました（期限 {{.Expires}}、{{.Remaining}}）。期限は今から最長 24 時間なので、指定より短くなっています"
 msg_cache_removed = "終了しました: {{.Count}} 件（そのセッションでは、以後は毎回 Touch ID になります）"
 list_profile = "{{.Name}}  （キー {{.Count}} 個、更新 {{.Updated}}）"
 list_no_index = "{{.Name}}  (索引なし, 更新 {{.Updated}})"
@@ -378,6 +427,7 @@ comp_opt_ttl = "有効期限（既定 30m、最長 24h）"
 comp_opt_only = "キャッシュを許すプロファイル（カンマ区切り）"
 comp_opt_dashdash = "この後に起動するコマンド（省略時はシェル）"
 comp_session_status = "今のセッションの状態を表示"
+comp_session_extend = "今のセッションの期限を延ばす（Touch ID）"
 comp_cache_info = "このセッションのキャッシュ情報"
 comp_cache_list = "動いているすべてのセッションの一覧"
 comp_cache_rm = "セッションを終了（Touch ID）"
@@ -387,11 +437,102 @@ comp_ttl_15m = "15分"
 comp_ttl_30m = "30分（既定）"
 comp_ttl_1h = "1時間"
 comp_ttl_2h = "2時間"
+comp_ttl_3h = "3時間"
 comp_tag_command = "se-env のコマンド"
 comp_tag_profile = "プロファイル"
 comp_tag_key = "キー"
 comp_tag_cache = "セッション"
 comp_session_desc = "{{.Cmd}} 対象 {{.Scope}}"
+
+
+# ---- SSH ホスト（host, ssh, sshm, ssh-mcp）----
+usage_host = "使い方: se-env host add | ls | rm | sync | setup   （詳しくは se-env help）"
+usage_host_add = "使い方: se-env host add <profile> <別名> --host <値|@KEY> [--user <値|@KEY>] [--port <値|@KEY>] [--jump <値|@KEY>] [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <パス>]"
+usage_host_ls = "使い方: se-env host ls [<profile>] [--json]"
+usage_host_rm = "使い方: se-env host rm <profile> <別名>"
+usage_host_sync = "使い方: se-env host sync   （引数なし）"
+usage_host_setup = "使い方: se-env host setup [--include | --no-include]"
+usage_ssh_batch = "使い方: se-env __ssh-batch <profile> <別名> <コマンド>   （se-env ssh-mcp が使う）"
+usage_ssh_mcp = "使い方: se-env ssh-mcp [--only <profile>,<profile>...]"
+err_host_alias = "ホストの別名が不正です: {{.Alias}}（英数字と . _ -。先頭は英数字か _）"
+err_host_field = "{{.Field}} の値が不正です: {{.Value}}（空白・引用符・%・# を含まない値か、プロファイルのキーを指す @KEY）"
+err_host_alias_taken = "別名 {{.Alias}} はプロファイル {{.Profile}} で定義済みです。別名はプロファイルをまたいで一意にしてください（先に削除: se-env host rm {{.Profile}} {{.Alias}}）"
+err_host_ambiguous = "別名 {{.Alias}} が複数のプロファイルで定義されています。se-env host rm で1つだけ残してください（確認: se-env host ls）"
+err_host_missing_ref = "ホスト {{.Alias}} が参照する {{.Key}} がプロファイル {{.Profile}} にありません（追加: se-env set {{.Profile}} {{.Key}}）"
+err_host_bad_value = "プロファイル {{.Profile}} のホスト {{.Alias}}: {{.Field}} の値が使えません（空白・引用符・%・# は不可）"
+err_host_ref_public = "プロファイル {{.Profile}} の {{.Key}} は公開値です。パスワードや秘密鍵は秘密の値にしてください（--public なしで set し直す）"
+err_host_key_exists = "{{.Key}} はプロファイル {{.Profile}} に既にあり、このホストが作ったキーではありません。--pass-key/--key-key {{.Key}} で参照するか、先に削除してください"
+err_host_not_found = "プロファイル {{.Profile}} にホスト {{.Alias}} はありません（確認: se-env host ls）"
+err_host_key_invalid = "このホストの秘密鍵を読めません（暗号化されていない OpenSSH 形式か PEM 形式が必要です。--key-file で登録し直してください）"
+err_key_file = "{{.Path}} から秘密鍵を読めません（パスフレーズの誤りか、秘密鍵ではないファイル）"
+err_helper = "補助プログラム {{.Path}} を作れません: {{.Detail}}"
+err_ssh_not_found = "PATH の絶対パスのディレクトリに ssh が見つかりません（se-env のシムは数えません）"
+err_ssh_too_old = "{{.Path}} は古すぎます。パスワードを渡すには OpenSSH 8.4 以降が必要です（SSH_ASKPASS_REQUIRE）"
+err_ssh_not_registered = "{{.Alias}} は se-env に登録されたホストではありません（確認: se-env host ls）"
+err_sshm_not_found = "PATH に sshm が見つかりません。先にインストールしてください（https://github.com/Gu1llaum-3/sshm 例: brew install Gu1llaum-3/sshm/sshm）"
+label_ssh_password = "{{.Alias}}（{{.Profile}}）の SSH パスワード"
+label_key_passphrase = "{{.Path}} のパスフレーズ（1回だけ使います。鍵はパスフレーズなしにして、se-env の暗号化で保存します）"
+auth_target_host = "プロファイル「{{.Profile}}」の SSH ホスト {{.Alias}}"
+auth_do_host_add = "ホストの定義を保存（暗号化し直すためにプロファイルを読みます）"
+auth_do_host_rm = "ホストの定義と、host add がそのために作ったパスワード・鍵を削除"
+auth_do_ssh_login = "ssh でログイン（パスワードや鍵は ssh にだけ渡します）"
+auth_do_ssh_cmd = "ssh で「{{.Cmd}}」を実行（パスワードや鍵は ssh にだけ渡します）"
+auth_do_ssh_ai = "AI エージェントのために ssh で「{{.Cmd}}」を実行（se-env ssh-mcp）"
+auth_cmd_cut = " …（ほかに {{.Count}} 文字あり、表示していません）"
+auth_kind_password = "パスワード"
+auth_kind_key = "鍵"
+word_hidden = "（秘密）"
+col_alias = "別名"
+col_profile = "プロファイル"
+col_host = "ホスト"
+col_user = "ユーザー"
+col_port = "ポート"
+col_auth = "認証"
+col_jump = "踏み台"
+col_tags = "タグ"
+msg_no_hosts = "（SSH ホストはまだありません: se-env host add <profile> <別名> --host <アドレス> ...）"
+msg_host_added = "ホスト {{.Alias}} を {{.Profile}} に追加しました（{{.Key}}）"
+msg_host_updated = "{{.Profile}} のホスト {{.Alias}} を更新しました（{{.Key}}）"
+msg_host_removed = "{{.Profile}} からホスト {{.Alias}} を削除しました（{{.Keys}}）"
+msg_host_synced = "登録ホストの ssh 設定: {{.Path}}"
+msg_helpers_ready = "補助プログラム: {{.Askpass}}（SSH_ASKPASS）、{{.Shim}}（sshm 用の ssh）"
+msg_include_present = "{{.Path}} は既に読み込んでいます"
+msg_include_added = "{{.Path}} に Include 行を追加しました（元のファイルは {{.Path}}.se-env.bak）"
+confirm_include = "ssh と sshm が登録ホストを使えるよう、{{.Path}} の先頭に「{{.Line}}」を追加しますか？"
+hint_include = "{{.Path}} は変更していません。ssh と sshm に登録ホストを見せるには、先頭に次の行を追加してください: {{.Line}}"
+hint_sshm_include = "{{.Path}} がまだ登録ホストを読み込んでいないため、sshm には表示されません（実行: se-env host setup）"
+warn_sshm_override = "{{.Path}}: {{.Alias}} の {{.Field}} {{.Value}} は使われません。se-env ssh は登録した値（{{.Real}}）で接続します。変えるには定義を置き換えてください: se-env host add {{.Profile}} {{.Alias}} …"
+msg_host_setup_next = """次に:
+  se-env sshm                         すべての ssh を se-env 経由にして sshm を起動
+  se-env ssh <別名> [コマンド]         登録ホストに ssh
+  Claude Code（MCP）に登録:  claude mcp add se-env-ssh -- {{.Self}} ssh-mcp
+  （一部のプロファイルだけ見せるときは ssh-mcp の後に --only <profile>）"""
+msg_ssh_passthrough = "{{.Alias}} は登録されていますが {{.Reason}} が指定されたので、se-env を通さずに ssh を実行します（se-env はパスワードや鍵を渡しません）"
+warn_host_duplicates = "複数のプロファイルで定義されている別名（ssh・sshm・MCP サーバーは無視します）: {{.Aliases}}"
+warn_host_sync = "{{.Path}} を更新できません: {{.Detail}}"
+comp_cmd_host = "SSH ホスト: add, ls, rm, sync, setup"
+comp_cmd_ssh = "登録ホストに ssh（パスワードや鍵はプロファイルから）"
+comp_cmd_sshm = "すべての ssh を se-env 経由にして sshm を起動"
+comp_cmd_ssh_mcp = "登録ホストでコマンドを実行する MCP サーバー（stdio）"
+comp_host_add = "ホストを追加・更新（既存プロファイルなら Touch ID）"
+comp_host_ls = "ホスト一覧（Touch ID 不要）"
+comp_host_rm = "ホストと、host add がそのために作ったキーを削除（Touch ID）"
+comp_host_sync = "登録ホストの ssh 設定を書き直す"
+comp_host_setup = "補助プログラムを作り、Include 行を追加（初回のみ）"
+comp_opt_host = "アドレス（値か @KEY）"
+comp_opt_user = "ユーザー（値か @KEY）"
+comp_opt_port = "ポート（値か @KEY）"
+comp_opt_jump = "踏み台（ProxyJump。値か @KEY）"
+comp_opt_tags = "タグ（カンマ区切り）"
+comp_opt_pass_key = "パスワードを持つプロファイルのキー"
+comp_opt_ask_pass = "パスワードを伏せ字で入力してプロファイルに保存"
+comp_opt_key_key = "秘密鍵を持つプロファイルのキー"
+comp_opt_key_file = "秘密鍵ファイルをプロファイルに取り込む"
+comp_opt_json = "JSON で出力"
+comp_opt_include = "確認せずに Include 行を追加"
+comp_opt_no_include = "ssh の設定ファイルには触れない"
+comp_opt_only_mcp = "MCP サーバーが使ってよいプロファイル（カンマ区切り）"
+comp_tag_host = "SSH ホスト"
 
 # ---- アプリのセッション、再開 ----
 err_unlock_no_session = "ここで開けるセッションがありません。アプリの中なら、先に se-env app add <アプリ> <profile>... で登録してください。シェルなら se-env session で始めてください"
@@ -402,7 +543,7 @@ err_app_not_registered = "'{{.Name}}' に一致する登録済みのアプリが
 err_invalid_app_ttl = "--ttl の値が正しくありません: {{.Value}}（例: 30m, 1h。アプリでは最長 8h）"
 usage_unlock = "使い方: se-env unlock   （オプションなし）"
 usage_app = "使い方: se-env app [list | add [--ttl 1h] <アプリ> <profile>... | rm <アプリ>]"
-auth_target_session = "このセッション（いまは何も復号しない）"
+auth_target_unlock = "このセッション（いまは何も復号しない）"
 auth_do_unlock = "セッションを再開する（se-env unlock）"
 auth_do_open_app = "アプリ {{.App}}（{{.Path}}）のセッションを開く"
 auth_do_app_add = "アプリ {{.App}}（{{.Path}}）を登録する。以後は1回の許可で、アプリから起動したすべてのプログラムが {{.Minutes}} 分間読めるようになる"

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -265,18 +266,31 @@ func stopChildren() {
 	_ = exec.Command("/usr/bin/pkill", "-TERM", "-P", strconv.Itoa(os.Getpid())).Run()
 }
 
-func installInterruptHandler() {
+// installInterruptHandler returns a function that removes the handler again
+// (`se-env ssh` hands signals over to ssh once it runs).
+func installInterruptHandler() (stop func()) {
 	sigs := make(chan os.Signal, 1)
+	done := make(chan struct{})
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
-		s := <-sigs
-		stopChildren()
-		code := 1
-		if sig, ok := s.(syscall.Signal); ok {
-			code = 128 + int(sig)
+		select {
+		case s := <-sigs:
+			stopChildren()
+			code := 1
+			if sig, ok := s.(syscall.Signal); ok {
+				code = 128 + int(sig)
+			}
+			os.Exit(code)
+		case <-done:
 		}
-		os.Exit(code)
 	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			signal.Stop(sigs)
+			close(done)
+		})
+	}
 }
 
 // ignoreInterrupts keeps destroy from being stopped half-way.

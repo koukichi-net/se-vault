@@ -241,6 +241,14 @@ func (a *app) cachedText(si sessionInfo, none string) string {
 	return strings.Join(parts, ", ")
 }
 
+// whenText shows a time to the minute, with the date when it is not today.
+func whenText(t, now time.Time) string {
+	if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+		return t.Format("15:04")
+	}
+	return t.Format("2006-01-02 15:04")
+}
+
 func (a *app) remaining(exp int64) string {
 	left := exp - time.Now().Unix()
 	if left <= 0 {

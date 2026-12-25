@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -305,13 +306,25 @@ func isConnRefused(err error) bool { return errors.Is(err, syscall.Errno(wsaECON
 // is nothing to stop.
 func stopChildren() {}
 
-func installInterruptHandler() {
+// installInterruptHandler returns a function that removes the handler again.
+func installInterruptHandler() (stop func()) {
 	sigs := make(chan os.Signal, 1)
+	done := make(chan struct{})
 	signal.Notify(sigs, os.Interrupt)
 	go func() {
-		<-sigs
-		os.Exit(130)
+		select {
+		case <-sigs:
+			os.Exit(130)
+		case <-done:
+		}
 	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			signal.Stop(sigs)
+			close(done)
+		})
+	}
 }
 
 func ignoreInterrupts()  { signal.Ignore(os.Interrupt) }

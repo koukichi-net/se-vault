@@ -34,7 +34,7 @@ const softwarePrefix = "AGE-SECRET-KEY-"
 var softwareKeys bool
 
 func (a *app) pluginUI() *plugin.ClientUI {
-	return &plugin.ClientUI{
+	ui := &plugin.ClientUI{
 		DisplayMessage: func(name, msg string) error {
 			fmt.Fprintf(os.Stderr, "age-plugin-%s: %s\n", name, msg)
 			return nil
@@ -47,6 +47,11 @@ func (a *app) pluginUI() *plugin.ClientUI {
 		},
 		WaitTimer: func(name string) { fmt.Fprintln(os.Stderr, a.t.S("msg_waiting_auth")) },
 	}
+	if a.quiet {
+		ui.DisplayMessage = func(string, string) error { return nil }
+		ui.WaitTimer = nil
+	}
+	return ui
 }
 
 func dataLines(b []byte) []string {
@@ -590,6 +595,16 @@ func (a *app) loadFreshProfile(p string, allowUnsafe bool) (map[string]string, m
 	return a.checked(p, l, err)
 }
 
+// loadForChange reads a profile that is about to be saved again. The session
+// of an application is for reading: changing a profile asks for Touch ID.
+// Inside `se-env session` a cached profile can be changed.
+func (a *app) loadForChange(p string) (map[string]string, map[string]bool, error) {
+	if a.activeSession() == nil {
+		return a.loadFreshProfile(p, false)
+	}
+	return a.loadProfile(p)
+}
+
 func (a *app) load(p string) (map[string]string, error) {
 	kv, _, err := a.loadProfile(p)
 	return kv, err
@@ -740,9 +755,20 @@ func (a *app) allProfiles() []string {
 
 // authPresence proves presence with the Secure Enclave key itself, never a
 // session: encrypt a random challenge to the key and decrypt it.
-func (a *app) authPresence() bool { return a.authPresenceText(a.authReason(nil)) }
+func (a *app) authPresence() bool {
+	return a.provePresence(a.pluginUI(), a.authReason(nil))
+}
 
-func (a *app) authPresenceText(text string) bool {
+// agentPresence is authPresence for the session's agent, which shares the
+// terminal with the session's command (often a full-screen program): the
+// dialog text is given (extendReason) and nothing is printed while it waits.
+func (a *app) agentPresence(reason string) bool {
+	return a.provePresence(quietPluginUI(a), reason)
+}
+
+// provePresence encrypts a random challenge to the key of identity.txt and
+// decrypts it, showing reason in the Touch ID dialog.
+func (a *app) provePresence(ui *plugin.ClientUI, reason string) bool {
 	l, err := a.identityLine()
 	if err != nil {
 		return false
@@ -751,7 +777,12 @@ func (a *app) authPresenceText(text string) bool {
 	if err != nil {
 		return false
 	}
-	id, err := a.parseIdentity(l)
+	var id age.Identity
+	if strings.HasPrefix(l, identityPrefix) {
+		id, err = plugin.NewIdentity(l, ui)
+	} else {
+		id, err = age.ParseX25519Identity(l)
+	}
 	if err != nil {
 		return false
 	}
@@ -761,9 +792,18 @@ func (a *app) authPresenceText(text string) bool {
 		return false
 	}
 	var got []byte
-	err = withText(a, text, func() (err error) {
+	err = withText(a, reason, func() (err error) {
 		got, err = decryptBytes(ct, id)
 		return err
 	})
 	return err == nil && bytes.Equal(got, challenge)
+}
+
+// quietPluginUI answers the plugin like pluginUI but writes nothing to the
+// terminal.
+func quietPluginUI(a *app) *plugin.ClientUI {
+	ui := a.pluginUI()
+	ui.DisplayMessage = func(string, string) error { return nil }
+	ui.WaitTimer = nil
+	return ui
 }

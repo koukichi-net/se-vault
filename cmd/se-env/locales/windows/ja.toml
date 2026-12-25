@@ -33,7 +33,8 @@ help = '''se-env {{.Version}} — Windows Hello（TPM）で保護したAPIキー
   get <profile> <KEY>           値を標準出力へ（Touch ID）
                                 ※ 出力が記録される場所（ログやチャットの履歴など）では使わない
   exec <profile> -- <cmd...>    プロファイルのキーを環境変数にして cmd を実行（Touch ID 1回）
-                                値は cmd の子プロセスにだけ渡り、シェルには残りません
+                                値は cmd の子プロセスにだけ渡り、シェルには残りません。SSHPASS_* と
+                                SSHKEY_*（host add が作る SSH の秘密情報）は渡しません
                                 例: se-env exec work -- gh repo list
   header <profile> <KEY> [--name <Header>] [--prefix <text>]
                                 HTTPヘッダーを JSON で出力（Touch ID）。既定は
@@ -68,6 +69,8 @@ help = '''se-env {{.Version}} — Windows Hello（TPM）で保護したAPIキー
                                   --only  キャッシュを許すプロファイル（それ以外は毎回 Touch ID）
                                 例: se-env session --only work -- claude
   session status                cache と同じ（今のセッションの情報）
+  session extend <期間>         今のセッションの期限を <期間> だけ延ばす（例: 1h）。Touch ID が必要。
+                                延ばせるのは今から最長 24h まで。セッションの中でだけ使える
   lock                          今のセッションのキャッシュを消す（次の利用で再び Touch ID）
   unlock                        期限が切れたセッションを再開、または延長する（Touch ID 1回）。
                                 動いているコマンドを起動し直す必要はない
@@ -92,6 +95,33 @@ help = '''se-env {{.Version}} — Windows Hello（TPM）で保護したAPIキー
   cache rm --all                すべてのセッションを終了する（Touch ID 必須）
                                 終了したセッションでは、そのコマンドが終わるまで毎回 Touch ID になる
                                 （lock は今のセッションだけを、Touch ID なしで一時的に消す）
+
+SSH ホスト（ssh・sshm・AI エージェント用。詳しくは docs/ssh.ja.md）
+  host add <profile> <別名> --host <値|@KEY> [--user <値|@KEY>] [--port <値|@KEY>] [--jump <値|@KEY>]
+           [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <パス>]
+                                ホストを登録（既にあれば更新）。定義は公開値のキー SSHHOST_<ID> 1つで、
+                                各項目は @KEY でプロファイルのほかのキーを参照できる。
+                                --ask-pass はパスワードを伏せ字で入力して SSHPASS_<ID> に保存、
+                                --key-file は秘密鍵を SSHKEY_<ID> に保存（パスフレーズは1回だけ
+                                聞いて外す）。別名はプロファイルをまたいで一意
+                                例: se-env host add noc core-rt01 --host 10.0.0.1 --user @NOC_USER --pass-key NOC_PASS
+  host ls [<profile>] [--json]  ホスト一覧（Touch ID 不要。秘密のキーの値は表示しない）
+  host rm <profile> <別名>      ホストと、host add がそのために作った SSHPASS_/SSHKEY_ を削除
+                                （セッションの中でも必ず Touch ID）
+  host sync                     登録ホストの ssh 設定（<home>/ssh/config）を書き直す
+  host setup [--include | --no-include]
+                                初回のみ: 補助プログラム（bin/se-env-askpass、shim/ssh）を作り、
+                                ~/.ssh/config の先頭に <home>/ssh/config の Include 行を追加
+  ssh [<ssh のオプション>] <別名> [<コマンド>]
+                                登録ホストに ssh（Touch ID）。アドレスとポート（定義になければ 22）は
+                                必ず暗号化された正本から取る。ユーザーと踏み台も、定義にあれば正本から
+                                取り、なければ ssh の設定で決まることがある。パスワードは SSH_ASKPASS
+                                で、鍵はその ssh 専用のエージェントで ssh にだけ渡す。
+                                登録していないホストはふつうの ssh
+  sshm [<引数>]                 sshm が起動する ssh をすべて se-env ssh 経由にして sshm を起動
+  ssh-mcp [--only p1,p2]        AI エージェント用の MCP サーバー（stdio）。登録ホストの一覧・情報・
+                                疎通確認・コマンド実行。セッションの外では実行のたびに Touch ID
+                                例: claude mcp add se-env-ssh -- %LOCALAPPDATA%\se-env\bin\se-env.exe ssh-mcp
 
 セットアップ
   init                          Secure Enclave 鍵を作成（最初の1回だけ）

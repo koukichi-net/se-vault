@@ -12,6 +12,7 @@ import (
 //	__complete profiles        profile names
 //	__complete keys <profile>  key names from the index
 //	__complete sessions        "<id8>:<description>" for each running session
+//	__complete hosts [profile] "<alias>:<profile> <address>" for each SSH host (plaintext copies)
 //	__complete msgs            "<id>\t<text>" for completion descriptions
 func (a *app) cmdComplete(args []string) error {
 	if len(args) == 0 {
@@ -33,6 +34,18 @@ func (a *app) cmdComplete(args []string) error {
 		for _, si := range a.sessions() {
 			fmt.Printf("%s:%s\n", si.ID[:8],
 				a.t.S("comp_session_desc", "Cmd", a.cmdText(si, ":"), "Scope", a.scopeText(si)))
+		}
+	case "hosts":
+		kh := a.knownHosts()
+		for _, d := range kh.defs {
+			if len(args) > 1 && args[1] != "" && args[1] != d.Profile {
+				continue
+			}
+			addr, hidden := kh.shown(d, "host", d.Host)
+			if hidden {
+				addr = a.t.S("word_hidden")
+			}
+			fmt.Printf("%s:%s %s\n", d.Alias, d.Profile, printable(addr))
 		}
 	case "msgs":
 		for _, id := range a.t.messageIDs("comp_") {

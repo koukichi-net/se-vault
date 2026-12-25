@@ -73,8 +73,19 @@ func TestMain(m *testing.M) {
 	if path := os.Getenv("SE_ENV_TEST_FAKE_AGENT"); path != "" {
 		fakeAgent(path)
 	}
+	// The tests never touch the user's ssh config.
+	userSSHConfig = func() (string, error) {
+		if p := os.Getenv("SE_ENV_TEST_SSH_CONFIG"); p != "" {
+			return p, nil
+		}
+		return filepath.Join(os.TempDir(), "se-env-test-no-ssh-config", "config"), nil
+	}
+	if v := os.Getenv("SE_ENV_TEST_SSH_ARGS"); v != "" {
+		testSSHArgs = strings.Split(v, "\x1f")
+	}
 	if home := os.Getenv("SE_ENV_TEST_HOME"); home != "" {
-		os.Exit(report(appAt(home).run(os.Args[1:])))
+		// Started as se-env, as its askpass helper, or as the ssh shim.
+		os.Exit(report(appAt(home).run(dispatchArgs(os.Args[0], os.Args[1:]))))
 	}
 	code := m.Run()
 	for _, f := range testCleanups {
@@ -171,6 +182,7 @@ func TestTemplatesRender(t *testing.T) {
 		"Prompt", "Label", "Opt", "Value", "ID", "Start", "Expires", "Remaining", "Scope", "Cached",
 		"State", "Created", "Profiles", "Keys", "AtLeast", "Servers", "Phrase", "Seconds", "Paths", "Count", "Updated",
 		"Shown", "Real", "Chain", "Action", "Header", "Target", "Session", "Detail",
+		"Alias", "Field", "Askpass", "Shim", "Line", "Reason", "Aliases",
 		"App", "Minutes", "Who"} {
 		data[k] = "X"
 	}

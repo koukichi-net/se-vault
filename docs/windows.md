@@ -114,6 +114,7 @@ se-env init       # create the Windows Hello key (once; Windows Hello asks twice
 
 - The home is always the directory above `se-env.exe`. Under `%LOCALAPPDATA%` its ACL already allows only you, SYSTEM and Administrators. Do not use the build directory as the home (§8).
 - Keep `se_env_win.dll` in the same directory as `se-env.exe`.
+- For SSH hosts, sshm and the MCP server, run `se-env host setup` once. It creates `bin\se-env-askpass.exe` (a hard link or copy of se-env.exe) and `shim\ssh.exe`, and replaces them after you install a new se-env.exe (so does `se-env sshm`). See [ssh.md](ssh.md) §8; these parts have not been tested on a real machine yet.
 - Messages follow `SE_ENV_LANG`, `LC_ALL`, `LC_MESSAGES` or `LANG`; without them, the Windows user locale.
 
 ## 5. The key (Windows Hello)
@@ -167,6 +168,7 @@ The plugin shows the "who asks, for what, to do what" text that se-env passes ([
 
 - The plugin uses the text only when its parent is the `se-env.exe` in the plugin's own directory. It compares the real path of the executable and checks that the parent started before the plugin. Otherwise it says the request did not come from se-env.
 - Besides the text, Windows shows the name of the requesting app. For a request from se-env that is `age-plugin-winhello`.
+- For `se-env session extend`, the session's own `se-env session` process starts the plugin and writes the text ([design.md](design.md) §5); the plugin's parent is then that process. As for every request, the plugin attaches the dialog to the window in the foreground.
 - Other programs of the same user can also ask this key to decrypt and show any text they like (a fake "se-env: get work/TOKEN" was shown verbatim on a real machine). They cannot skip the prompt itself. Do not trust the text of the dialog alone: judge by whether you just did that.
 - Face recognition may approve the moment the dialog appears. If you want to read a request before you refuse it, use a PIN or a fingerprint.
 

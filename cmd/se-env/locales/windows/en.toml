@@ -35,7 +35,8 @@ Values
   get <profile> <KEY>           print a value (Touch ID)
                                 Avoid it where output is recorded (logs, chat transcripts)
   exec <profile> -- <cmd...>    run cmd with the profile's keys as environment variables (one Touch ID)
-                                Values reach only cmd's process, never your shell
+                                Values reach only cmd's process, never your shell. SSHPASS_* and
+                                SSHKEY_* (SSH secrets made by host add) are never passed
                                 e.g. se-env exec work -- gh repo list
   header <profile> <KEY> [--name <Header>] [--prefix <text>]
                                 print an HTTP header as JSON (Touch ID). Default:
@@ -67,6 +68,8 @@ Sessions (skip Touch ID for a while)
                                   --only  profiles that may be cached (others always ask)
                                 e.g. se-env session --only work -- claude
   session status                same as `cache`
+  session extend <duration>     move this session's expiry later by <duration> (e.g. 1h). Asks
+                                for Touch ID; at most 24h from now. Run inside the session only
   lock                          drop this session's cache (the next use asks again)
   unlock                        open the session again after its TTL, or extend it (one Touch ID).
                                 The command keeps running; nothing has to be restarted
@@ -89,6 +92,34 @@ Session caches
   cache rm --all                end every session (Touch ID)
                                 An ended session asks for Touch ID every time until its command
                                 exits (`lock` only clears this session's cache, without Touch ID)
+
+SSH hosts (for ssh, sshm and AI agents; see docs/ssh.md)
+  host add <profile> <alias> --host <v|@KEY> [--user <v|@KEY>] [--port <v|@KEY>] [--jump <v|@KEY>]
+           [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <path>]
+                                register (or update) a host: one public key SSHHOST_<ID> whose
+                                fields refer to other keys of the profile with @KEY.
+                                --ask-pass asks for a password (hidden) and stores it as SSHPASS_<ID>;
+                                --key-file stores a private key as SSHKEY_<ID> (a passphrase is
+                                asked once and removed). An alias must be unique across profiles
+                                e.g. se-env host add noc core-rt01 --host 10.0.0.1 --user @NOC_USER --pass-key NOC_PASS
+  host ls [<profile>] [--json]  list hosts (no Touch ID; values of secret keys are not shown)
+  host rm <profile> <alias>     remove a host and the SSHPASS_/SSHKEY_ keys host add made for it
+                                (Touch ID, even inside a session)
+  host sync                     rewrite the ssh config of the hosts (<home>/ssh/config)
+  host setup [--include | --no-include]
+                                once: create the helpers (bin/se-env-askpass, shim/ssh) and add an
+                                Include line for <home>/ssh/config to the top of ~/.ssh/config
+  ssh [<ssh options>] <alias> [<command>]
+                                ssh to a registered host (Touch ID). Address and port (22 if the
+                                host has none) always come from the encrypted profile; user and
+                                jump host too when the host defines them, otherwise ssh's config
+                                may set them. The password reaches ssh through SSH_ASKPASS, the
+                                key through an agent for that ssh only.
+                                Any other host: the system's ssh, unchanged
+  sshm [<args>]                 run sshm with every ssh it starts going through se-env ssh
+  ssh-mcp [--only p1,p2]        MCP server (stdio) for AI agents: list, info, ping and exec on
+                                registered hosts. Outside a session each exec asks for Touch ID
+                                e.g. claude mcp add se-env-ssh -- %LOCALAPPDATA%\se-env\bin\se-env.exe ssh-mcp
 
 Setup
   init                          create the Secure Enclave key (once)
