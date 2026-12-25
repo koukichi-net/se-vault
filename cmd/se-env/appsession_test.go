@@ -402,3 +402,23 @@ func TestAppAgentIsSeEnv(t *testing.T) {
 		t.Fatal("accepted as an application's agent")
 	}
 }
+
+// Claude Code starts each MCP server on its own (also when the user connects
+// them again one by one): `exec` for a local server, `header` for a remote
+// one, with different profiles. One Touch ID covers all of them, as it covers
+// `ssh` hosts; changing a profile still asks.
+func TestAppSessionMCPServersOneByOne(t *testing.T) {
+	a, prog := appSetup(t, "1m")
+	cmd, out := appCmd(a, prog, `
+n() { c=$(cat "$SE_ENV_TEST_HOME/prompts" 2>/dev/null | wc -l); rm -f "$SE_ENV_TEST_HOME/prompts"; [ $c -eq $1 ] || { echo "$2: $c prompts, want $1"; exit 1; }; }
+"$SE_ENV_BIN" exec work -- /bin/sh -c '[ "$K" = w ]' || exit 1; n 1 first
+for i in 1 2 3; do
+  sleep 0.3
+  /bin/sh -c '"$SE_ENV_BIN" header mail K >/dev/null; exit $?' || exit 1; n 0 "header $i"
+  /bin/sh -c '"$SE_ENV_BIN" exec work -- /bin/sh -c "[ \"\$K\" = w ]"; exit $?' || exit 1; n 0 "exec $i"
+done
+"$SE_ENV_BIN" host add work web --host 192.0.2.1 --pass-key K || exit 1; n 1 host-add-asks`)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}

@@ -9,10 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"strings"
 	"sync"
 )
 
-const version = "0.10.0"
+const version = "0.11.0"
 
 // exitTampered is the exit status when a profile's public values were changed
 // outside se-env. Nothing is run or printed in that case.
@@ -41,6 +42,8 @@ type app struct {
 	sessChecked bool
 
 	target, purpose string // what Touch ID is asked for, shown in the dialog (see want)
+
+	quiet bool // print nothing while Touch ID is shown: `se-env session` shares the terminal with its command
 
 	lockMu sync.Mutex
 	locked map[string]bool // profiles this process holds the vault lock for
@@ -136,7 +139,29 @@ func ageVersion() string {
 	return "unknown"
 }
 
+// progName is the name se-env was started as, without directory or ".exe".
+func progName(argv0 string) string {
+	n := strings.ToLower(filepath.Base(argv0))
+	return strings.TrimSuffix(n, ".exe")
+}
+
+// dispatchArgs turns how se-env was started into a command: as the askpass
+// helper (bin/se-env-askpass) or as the ssh shim (shim/ssh) it acts as
+// `se-env __askpass` or `se-env ssh`.
+func dispatchArgs(argv0 string, args []string) []string {
+	switch progName(argv0) {
+	case "se-env-askpass":
+		return append([]string{"__askpass"}, args...)
+	case "ssh":
+		return append([]string{"ssh"}, args...)
+	}
+	return args
+}
+
 func main() {
+	if code, ok := shimRelay(); ok {
+		os.Exit(code)
+	}
 	if err := platformInit(); err != nil {
 		fmt.Fprintln(os.Stderr, "se-env:", err)
 		os.Exit(1)
@@ -146,7 +171,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "se-env:", err)
 		os.Exit(1)
 	}
-	os.Exit(report(a.run(os.Args[1:])))
+	os.Exit(report(a.run(dispatchArgs(os.Args[0], os.Args[1:]))))
 }
 
 // report prints an error, if it still needs printing, and returns the exit status.
@@ -175,7 +200,10 @@ func (a *app) run(args []string) error {
 		return exitCode(1)
 	}
 	cmd, rest := args[0], args[1:]
-	if cmd != "session" { // session forwards signals to its command instead
+	switch cmd {
+	case "session", "ssh", "__ssh-batch": // they hand signals to the command they run
+	case "__askpass": // restores the terminal itself (restoreOnSignal)
+	default:
 		installInterruptHandler()
 	}
 	switch cmd {
@@ -215,6 +243,18 @@ func (a *app) run(args []string) error {
 		return a.cmdDestroy(rest)
 	case "rekey":
 		return a.cmdRekey(rest)
+	case "host":
+		return a.cmdHost(rest)
+	case "ssh":
+		return a.cmdSSH(rest)
+	case "sshm":
+		return a.cmdSSHM(rest)
+	case "ssh-mcp":
+		return a.cmdSSHMCP(rest)
+	case "__ssh-batch":
+		return a.cmdSSHBatch(rest)
+	case "__askpass":
+		return a.cmdAskpass(rest)
 	case "__complete":
 		return a.cmdComplete(rest)
 	case "help", "-h", "--help":
@@ -267,6 +307,8 @@ func (a *app) checkPerms() error {
 		paths = append(paths, filepath.Dir(p), p)
 	}
 	paths = append(paths, a.platformPaths()...)
+	// The helpers run as se-env and handle passwords; the shim is on sshm's PATH.
+	paths = append(paths, a.askpassPath(), a.shimDir(), a.shimPath(), a.sshDir(), a.sshFragment())
 	for _, p := range paths {
 		if p == "" {
 			continue

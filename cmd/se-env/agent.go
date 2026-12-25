@@ -32,11 +32,12 @@ const (
 )
 
 type request struct {
-	Op      string `json:"op"` // status | acquire | put | forget | lock | end | open
+	Op      string `json:"op"` // status | acquire | put | forget | lock | end | extend | open
 	Profile string `json:"profile,omitempty"`
 	Sum     string `json:"sum,omitempty"`  // SHA-256 of the vault file the data came from
 	Data    []byte `json:"data,omitempty"` // decrypted profile
 	Key     []byte `json:"key,omitempty"`  // age file key of that vault file
+	TTL     int64  `json:"ttl,omitempty"`  // extend: seconds to add to the expiry
 }
 
 type response struct {
@@ -45,9 +46,25 @@ type response struct {
 	Sum  string       `json:"sum,omitempty"` // with a hit: SHA-256 of the vault file the data came from
 	Data []byte       `json:"data,omitempty"`
 	Info *sessionInfo `json:"info,omitempty"`
+	Err  string       `json:"err,omitempty"` // why a request was refused (extend: the ext* codes)
 
 	Denied bool `json:"denied,omitempty"` // the agent asked for Touch ID and did not get it
 }
+
+// Why an extension was refused (response.Err). An agent from an se-env
+// without `session extend` answers OK=false without a code.
+const (
+	extNotMember = "not_member" // the asking process is not in the session
+	extBusy      = "busy"       // the agent is waiting for Touch ID already
+	extDenied    = "denied"     // Touch ID failed or was cancelled
+	extExpired   = "expired"    // the session is over (or ended while Touch ID was shown)
+	extAtMax     = "at_max"     // already (nearly) 24 hours from now
+	extInvalid   = "invalid"    // bad duration, or the connection holds a profile lock
+)
+
+// minExtension is the least an extension must add: the expiry is shown to
+// the minute, and Touch ID for a few seconds more would be pointless.
+const minExtension = time.Minute
 
 type cachedInfo struct {
 	Name string `json:"name"`
@@ -79,19 +96,28 @@ func (e *cacheEntry) wipe() {
 }
 
 type agent struct {
-	a          *app
-	id, path   string
-	ln         *net.UnixListener
-	sys        sessionSys // how members are recognised (sys_*.go)
-	only       []string
-	cmd        string
-	ttl        time.Duration
-	start, exp time.Time // exp carries no monotonic reading: sleep counts towards the TTL
-	app        *appReg   // set for the session of an application
-	root       int       // app only: the application's process...
-	rootStart  time.Time // ...and when it started, so a reused pid is not taken for it
+	a         *app
+	id, path  string
+	ln        *net.UnixListener
+	sys       sessionSys // how members are recognised (sys_*.go)
+	only      []string
+	cmd       string
+	ttl       time.Duration
+	start     time.Time
+	app       *appReg   // set for the session of an application
+	root      int       // app only: the application's process...
+	rootStart time.Time // ...and when it started, so a reused pid is not taken for it
+
+	// prove shows Touch ID with the given dialog text in this process and
+	// reports whether it succeeded (app.agentPresence; the tests replace it).
+	prove func(reason string) bool
+	// extending is held while the agent waits for Touch ID (extend, open):
+	// one dialog at a time. It also serialises the agent's use of the
+	// process-wide dialog text (withText sets reasonEnv).
+	extending sync.Mutex
 
 	mu      sync.Mutex
+	exp     time.Time // under mu. No monotonic reading: sleep counts towards the TTL
 	entries map[string]*cacheEntry
 	locks   map[string]chan struct{}
 	closed  bool
@@ -116,7 +142,7 @@ func (a *app) newAgentID(id string, ttl time.Duration, only []string, cmdName st
 		return nil, err
 	}
 	os.RemoveAll(filepath.Join(a.runDir, "sessions")) // on-disk caches of se-env 0.4 and earlier
-	ag := &agent{a: a, id: id, path: a.sockPath(id), only: only, cmd: cmdName, ttl: ttl,
+	ag := &agent{a: a, id: id, path: a.sockPath(id), only: only, cmd: cmdName, ttl: ttl, prove: a.agentPresence,
 		entries: map[string]*cacheEntry{}, locks: map[string]chan struct{}{}, done: make(chan struct{})}
 	if len(ag.path) > sockPathMax {
 		return nil, a.fail("err_socket_path", "Path", ag.path)
@@ -226,6 +252,13 @@ func (ag *agent) wipeAllLocked() {
 	}
 }
 
+// expiry is when the session ends; extend may move it.
+func (ag *agent) expiry() time.Time {
+	ag.mu.Lock()
+	defer ag.mu.Unlock()
+	return ag.exp
+}
+
 // wipeAll drops every decrypted profile. What stays is their names and their
 // file keys, encrypted to the Secure Enclave key: `se-env unlock` gets them
 // back with one Touch ID.
@@ -311,6 +344,10 @@ func (ag *agent) unlock(p string) {
 func (ag *agent) info(member bool) *sessionInfo {
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
+	return ag.infoLocked(member)
+}
+
+func (ag *agent) infoLocked(member bool) *sessionInfo {
 	si := &sessionInfo{ID: ag.id, Cmd: ag.cmd, Pid: os.Getpid(), Start: ag.start.Unix(), Exp: ag.exp.Unix(),
 		Only: ag.only, Member: member}
 	if ag.app != nil {
@@ -430,6 +467,21 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 				ag.unlock(rq.Profile)
 				rs.OK = true
 			}
+		case "extend": // may wait for Touch ID without limit; the client waits too
+			if held != "" {
+				rs.Err = extInvalid
+				break
+			}
+			// Membership again, now: a process that has left the session's
+			// tree since it connected (macOS: its parents exited) no longer
+			// counts. On Windows a process cannot leave the job, so this
+			// gives the same answer as at accept.
+			// The session of an application has its own limit (maxAppTTL).
+			if ag.app != nil {
+				rs.Err = extInvalid
+				break
+			}
+			rs = ag.extend(pid, member && ag.isMember(pid, accepted), rq.TTL)
 		}
 		wipe(rq.Data)
 		wipe(rq.Key)
@@ -437,6 +489,57 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 			return
 		}
 	}
+}
+
+// extend moves the expiry of the session later by ttl seconds, at most to
+// 24 hours from now, after Touch ID shown by this process. The check is the
+// agent's own: a check in the client would let any member skip it by
+// writing to the socket. peer is the asking process (named in the dialog).
+//
+// Cached profiles stay cached. A session that is over is not brought back
+// this way; open does that.
+func (ag *agent) extend(peer int, member bool, ttl int64) response {
+	if !member {
+		return response{Err: extNotMember}
+	}
+	if ttl <= 0 || ttl > int64(maxTTL/time.Second) {
+		return response{Err: extInvalid}
+	}
+	if !ag.extending.TryLock() { // not queued: a second dialog behind the first would only confuse
+		return response{Err: extBusy}
+	}
+	defer ag.extending.Unlock()
+
+	now := time.Now()
+	ag.mu.Lock()
+	if ag.closed || !now.Before(ag.exp) {
+		ag.mu.Unlock()
+		return response{Err: extExpired}
+	}
+	from := ag.exp
+	si := ag.infoLocked(true)
+	ag.mu.Unlock()
+	to := from.Add(time.Duration(ttl) * time.Second)
+	if limit := now.Add(maxTTL).Round(0); to.After(limit) {
+		to = limit
+	}
+	if to.Sub(from) < minExtension {
+		return response{Err: extAtMax}
+	}
+
+	if !ag.prove(ag.a.extendReason(peer, *si, from, to)) {
+		return response{Err: extDenied}
+	}
+	// What the user approved is the expiry shown in the dialog. It applies
+	// even if the client has gone meanwhile, but not to a session that ended
+	// (or reached its old expiry) while the dialog was on screen.
+	ag.mu.Lock()
+	defer ag.mu.Unlock()
+	if ag.closed || !time.Now().Before(ag.exp) {
+		return response{Err: extExpired}
+	}
+	ag.exp = to
+	return response{OK: true, Info: ag.infoLocked(member)}
 }
 
 // lookup returns a copy of the cached profile if it still matches the vault

@@ -27,6 +27,7 @@ se-env exec work -- gh repo list          # 本人確認1回。値は gh にだ�
 - 削除にはセッションの中でも必ず本人確認を求めます。
 - 秘密ではない設定（URL やユーザー名）は、公開値として秘密と同じプロファイルに保存できます。公開値は本人確認なしで表示でき、平文の写しが se-env の外で書き換えられると、se-env は実行を止めて知らせます。
 - どのツールとも組み合わせられます。`exec` は秘密情報を環境変数として渡し、`header` は HTTP ヘッダーを JSON で出力します。AI のコーディング支援ツールを含め、ほかのツールとの組み合わせ方は[使用例](#ほかのツールとの組み合わせ例)で紹介しています。
+- SSH ホスト（パスワード、秘密鍵、アドレス）もプロファイルに置けます。`se-env ssh` は秘密情報をディスクにも引数にも環境変数にも置かずにログインし、`se-env sshm` は [sshm](https://github.com/Gu1llaum-3/sshm) をこれ経由で使えるようにし、`se-env ssh-mcp` を使うと AI エージェントがあなたの承認のもとでそのホストでコマンドを実行できます。[docs/ssh.ja.md](docs/ssh.ja.md) を参照してください。
 - 英語と日本語に対応しています。`SE_ENV_LANG`・`LC_ALL`・`LC_MESSAGES`・`LANG` から言語を選びます。
 - オフラインで動く小さな構成です。[age](https://github.com/FiloSottile/age) をライブラリとして組み込んだ Go の本体と、OS ごとの age のプラグインで動きます。実行時に通信しません。
 
@@ -91,13 +92,14 @@ se-env rm-profile --force work            # キーごとプロファイルを削
 ```sh
 se-env session --only work --ttl 30m -- <コマンド>   # 期限の既定は30分（最長24時間）。コマンドの既定はシェル
 se-env cache                              # このセッションの期限・対象・キャッシュ済みのプロファイル
+se-env session extend 1h                  # セッションの中で: 期限を延ばす（本人確認。今から最長24時間まで）
 se-env cache list                         # この PC で動いているすべてのセッション
 se-env cache rm --current | --all | <ID>  # セッションを終了する（本人確認）
 se-env lock                               # このセッションのキャッシュを消す（次の利用で再び本人確認）
 se-env unlock                             # 期限が切れたセッションを再開、または延長する（本人確認1回）
 ```
 
-セッションの中では、許可したプロファイルは最初の復号だけ本人確認を求めます。そのあとは、セッションが終わるか期限が切れるまで、メモリから応答します。復号した内容は、ssh-agent と同じように `se-env session` のプロセスが自分のメモリに持ちます。ディスクには何も書かず、環境変数にも鍵を入れません。応答するのは、`<コマンド>` の配下で起動したプロセスだけです（判定のしかたは OS ごとの文書にあります）。期限と `--only` もこのプロセスが管理するので、セッション内のプログラムが期限を延ばしたり対象を広げたりすることはできません。
+セッションの中では、許可したプロファイルは最初の復号だけ本人確認を求めます。そのあとは、セッションが終わるか期限が切れるまで、メモリから応答します。復号した内容は、ssh-agent と同じように `se-env session` のプロセスが自分のメモリに持ちます。ディスクには何も書かず、環境変数にも鍵を入れません。応答するのは、`<コマンド>` の配下で起動したプロセスだけです（判定のしかたは OS ごとの文書にあります）。期限と `--only` もこのプロセスが管理します。セッション内のプログラムは対象を広げられず、期限もあなたの本人確認なしには延ばせません。`se-env session extend` を受け付けるかどうかは `se-env session` のプロセスが決め、本人確認もそのプロセスが自分で求めます。期限の切れたセッションは延長できませんが、再開はできます。
 
 期限が切れても `<コマンド>` は動き続け、復号のたびに本人確認を求める状態に戻ります。セッションの中で `se-env unlock` を実行すると、同じ長さの期限で再開します。本人確認は1回で、それまで持っていたプロファイルがすべて戻ります。何も起動し直す必要はありません。`unlock` はプログラムからも実行できますが、あなたが許可しない限り再開しません。
 
@@ -197,6 +199,21 @@ Windows では `command` に `C:\\Users\\<you>\\AppData\\Local\\se-env\\bin\\se-
 
 ほかの形式のヘッダーには `--name` と `--prefix` を使います。例：`se-env header work API_TOKEN --name X-Api-Key --prefix ''`
 
+### SSH ホスト、sshm、AI エージェント
+
+ホストを一度登録すれば、アドレス・ユーザー・パスワードや鍵はプロファイルに置いたままで使えます。
+
+```sh
+se-env set noc NOC_PASS                                   # 多くのホストで共通のパスワード
+se-env host add noc core-rt01 --host 10.0.0.1 --user netops --pass-key NOC_PASS
+se-env host setup                                         # 初回のみ: 補助プログラムと ~/.ssh/config の Include 行
+se-env ssh core-rt01                                      # 本人確認のあとログイン
+se-env sshm                                               # すべての ssh を se-env 経由にして sshm を起動
+claude mcp add se-env-ssh -- ~/.local/bin/se-env ssh-mcp  # MCP サーバー: AI がコマンドを実行し、あなたが1回ずつ承認する
+```
+
+パスワードは、se-env が起動した ssh にだけ応える askpass 補助プログラムを通して、鍵はその ssh 専用のエージェントを通してだけ ssh に届きます。仕組み、MCP のツール、守れないことは [docs/ssh.ja.md](docs/ssh.ja.md) にあります。
+
 ## セキュリティ上の注意
 
 - 鍵を失うと、保管庫は復号できなくなります（PC の紛失や初期化。Windows では Hello の PIN の削除や TPM のクリアも）。復旧用の鍵はなく、これは意図した仕様です。APIキーを再発行できる状態にしておいてください。
@@ -221,6 +238,9 @@ Windows では `command` に `C:\\Users\\<you>\\AppData\\Local\\se-env\\bin\\se-
   vault/.<id>.bundle       アプリのプロファイルを1回の許可で開くためのファイル（暗号化済み。macOS）
   apps.json                登録したアプリ（macOS）
   run/<id>.sock            動作中のセッションのソケット（秘密はディスクに置かない）
+  run/<id>.ask, <id>.agt   動作中の `se-env ssh` のソケット（askpass のブローカー、鍵のエージェント）
+  ssh/config               登録した SSH ホストの ssh 設定（生成物。目安のみ）
+  bin/se-env-askpass       askpass 補助プログラム。shim/ssh は sshm 用の ssh（どちらも se-env。host setup で作成）
 ```
 
 リポジトリの構成：`cmd/se-env/`（Go のソース、テスト、`locales/`）、`win/`（Windows 用の Rust のソース）、`completions/`、`docs/`。`bin/`、鍵や保管庫のファイルは `.gitignore` で除外しています。

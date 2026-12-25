@@ -247,13 +247,7 @@ func (a *app) cmdSet(args []string) error {
 	} else {
 		a.want(a.t.S("auth_target_key", "Profile", p, "Key", k), a.t.S("auth_do_set"))
 	}
-	// The session of an application is for reading: changing a profile asks for
-	// Touch ID. Inside `se-env session` a cached profile can be changed.
-	load := a.loadProfile
-	if a.activeSession() == nil {
-		load = func(p string) (map[string]string, map[string]bool, error) { return a.loadFreshProfile(p, false) }
-	}
-	kv, pub, err := load(p)
+	kv, pub, err := a.loadForChange(p)
 	if err != nil {
 		return err
 	}
@@ -404,6 +398,11 @@ func (a *app) cmdExec(args []string) error {
 	path, err := lookPathIn(args[0], a.origPath)
 	if err != nil {
 		return a.fail("err_command_not_found", "Cmd", args[0])
+	}
+	for k := range kv { // SSH passwords and keys never go into an environment
+		if reservedSSHSecret(k) {
+			delete(kv, k)
+		}
 	}
 	return runCommand(path, args, a.childEnv(kv))
 }
@@ -619,6 +618,9 @@ func (a *app) cmdSession(args []string) error {
 	if len(args) > 0 && args[0] == "status" {
 		return a.cacheInfo()
 	}
+	if len(args) > 0 && args[0] == "extend" { // a command named extend: se-env session -- extend
+		return a.sessionExtend(args[1:])
+	}
 	ttl, only := "30m", ""
 loop:
 	for len(args) > 0 {
@@ -678,7 +680,7 @@ loop:
 	if scope == "" {
 		scope = a.t.S("word_all")
 	}
-	fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_session_started", "Expires", ag.exp.Format("15:04"), "Scope", scope))
+	fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_session_started", "Expires", ag.expiry().Format("15:04"), "Scope", scope))
 
 	cmd := exec.Command(path, args[1:]...)
 	cmd.Args[0] = args[0]
@@ -686,6 +688,7 @@ loop:
 	cmd.Env = a.childEnv(map[string]string{"SE_ENV_SESSION": ag.id}) // an ID, not a secret
 	sigs := catchSessionSignals()
 	defer sigs.stop()
+	a.quiet = true // from here on the terminal belongs to the command
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -694,6 +697,68 @@ loop:
 		fmt.Fprintln(os.Stderr, "se-env:", err) // the command runs without a session
 	}
 	return childExit(cmd.Wait())
+}
+
+// sessionExtend: session extend <duration>. Only asks: the session's agent
+// shows Touch ID itself and decides (agent.extend).
+func (a *app) sessionExtend(args []string) error {
+	if len(args) != 1 {
+		return a.fail("usage_session_extend")
+	}
+	d, ok := parseTTL(args[0])
+	if !ok {
+		return a.fail("err_invalid_duration", "Value", args[0])
+	}
+	s := a.activeSession()
+	if s == nil {
+		return a.fail("err_outside_session")
+	}
+	secs := int64(d / time.Second)
+	now := time.Now()
+	// Already at the limit: say so without announcing a dialog that will not
+	// come. The agent checks this again and decides.
+	if min(s.info.Exp+secs, now.Add(maxTTL).Unix())-s.info.Exp < int64(minExtension/time.Second) {
+		return a.fail("err_extend_at_max", "Expires", whenText(time.Unix(s.info.Exp, 0), now))
+	}
+	ac, err := a.dialAgent(s.path, ownAgent)
+	if err != nil {
+		return a.fail("err_session_unreachable")
+	}
+	defer ac.c.Close()
+	fmt.Fprintln(os.Stderr, a.t.S("prompt_auth"))
+	rs, err := ac.call(request{Op: "extend", TTL: secs}, 0) // Touch ID may take a while
+	if err != nil {
+		return a.fail("err_session_unreachable")
+	}
+	now = time.Now()
+	if !rs.OK || rs.Info == nil {
+		switch rs.Err {
+		case "":
+			return a.fail("err_extend_old_agent")
+		case extNotMember:
+			return a.fail("err_extend_not_member")
+		case extBusy:
+			return a.fail("err_extend_busy")
+		case extDenied:
+			return a.fail("err_extend_denied")
+		case extExpired:
+			return a.fail("err_extend_expired")
+		case extAtMax:
+			return a.fail("err_extend_at_max", "Expires", whenText(time.Unix(s.info.Exp, 0), now))
+		case extInvalid:
+			return a.fail("err_extend_invalid")
+		}
+		return a.fail("err_extend_refused", "Value", printable(rs.Err))
+	}
+	cleanInfo(rs.Info)
+	exp := rs.Info.Exp
+	msg := "msg_session_extended"
+	if exp < s.info.Exp+secs { // cut to 24 hours from now
+		msg = "msg_session_extended_capped"
+	}
+	fmt.Fprintln(os.Stderr, "se-env: "+a.t.S(msg, "Expires", whenText(time.Unix(exp, 0), now),
+		"Remaining", a.remaining(exp)))
+	return nil
 }
 
 func (a *app) cmdLock() error {

@@ -37,7 +37,8 @@ Values
   get <profile> <KEY>           print a value (Touch ID)
                                 Avoid it where output is recorded (logs, chat transcripts)
   exec <profile> -- <cmd...>    run cmd with the profile's keys as environment variables (one Touch ID)
-                                Values reach only cmd's process, never your shell
+                                Values reach only cmd's process, never your shell. SSHPASS_* and
+                                SSHKEY_* (SSH secrets made by host add) are never passed
                                 e.g. se-env exec work -- gh repo list
   header <profile> <KEY> [--name <Header>] [--prefix <text>]
                                 print an HTTP header as JSON (Touch ID). Default:
@@ -69,6 +70,8 @@ Sessions (skip Touch ID for a while)
                                   --only  profiles that may be cached (others always ask)
                                 e.g. se-env session --only work -- zsh
   session status                same as `cache`
+  session extend <duration>     move this session's expiry later by <duration> (e.g. 1h). Asks
+                                for Touch ID; at most 24h from now. Run inside the session only
   lock                          drop this session's cache (the next use asks again)
   unlock                        open the session again after its TTL, or extend it (one Touch ID).
                                 The command keeps running; nothing has to be restarted
@@ -104,6 +107,34 @@ Session caches
   cache rm --all                end every session (Touch ID)
                                 An ended session asks for Touch ID every time until its command
                                 exits (`lock` only clears this session's cache, without Touch ID)
+
+SSH hosts (for ssh, sshm and AI agents; see docs/ssh.md)
+  host add <profile> <alias> --host <v|@KEY> [--user <v|@KEY>] [--port <v|@KEY>] [--jump <v|@KEY>]
+           [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <path>]
+                                register (or update) a host: one public key SSHHOST_<ID> whose
+                                fields refer to other keys of the profile with @KEY.
+                                --ask-pass asks for a password (hidden) and stores it as SSHPASS_<ID>;
+                                --key-file stores a private key as SSHKEY_<ID> (a passphrase is
+                                asked once and removed). An alias must be unique across profiles
+                                e.g. se-env host add noc core-rt01 --host 10.0.0.1 --user @NOC_USER --pass-key NOC_PASS
+  host ls [<profile>] [--json]  list hosts (no Touch ID; values of secret keys are not shown)
+  host rm <profile> <alias>     remove a host and the SSHPASS_/SSHKEY_ keys host add made for it
+                                (Touch ID, even inside a session)
+  host sync                     rewrite the ssh config of the hosts (<home>/ssh/config)
+  host setup [--include | --no-include]
+                                once: create the helpers (bin/se-env-askpass, shim/ssh) and add an
+                                Include line for <home>/ssh/config to the top of ~/.ssh/config
+  ssh [<ssh options>] <alias> [<command>]
+                                ssh to a registered host (Touch ID). Address and port (22 if the
+                                host has none) always come from the encrypted profile; user and
+                                jump host too when the host defines them, otherwise ssh's config
+                                may set them. The password reaches ssh through SSH_ASKPASS, the
+                                key through an agent for that ssh only.
+                                Any other host: the system's ssh, unchanged
+  sshm [<args>]                 run sshm with every ssh it starts going through se-env ssh
+  ssh-mcp [--only p1,p2]        MCP server (stdio) for AI agents: list, info, ping and exec on
+                                registered hosts. Outside a session each exec asks for Touch ID
+                                e.g. claude mcp add se-env-ssh -- ~/.local/bin/se-env ssh-mcp
 
 Setup
   init                          create the Secure Enclave key (once)
@@ -199,6 +230,15 @@ err_command_not_found = "command not found: {{.Cmd}}"
 err_in_session = "already inside a se-env session (see: se-env cache)"
 err_invalid_ttl = "invalid --ttl: {{.Value}} (e.g. 30m, 1h; at most 24h)"
 err_outside_session = "this shell is not inside a session"
+err_invalid_duration = "invalid duration: {{.Value}} (e.g. 30m, 1h, 3h; at most 24h)"
+err_extend_not_member = "the session does not count this process as one of its own; the expiry was not changed"
+err_extend_busy = "this session is waiting for Touch ID already; try again when it is done"
+err_extend_denied = "authentication failed or was cancelled; the expiry was not changed"
+err_extend_expired = "the session has already expired, and an expired session cannot be extended. To open it again: se-env unlock"
+err_extend_at_max = "the session already lasts until {{.Expires}}. A session can last at most 24 hours from now, so it cannot be extended further"
+err_extend_invalid = "the session refused the request (invalid duration); the expiry was not changed"
+err_extend_old_agent = "this session was started by an older se-env and cannot be extended. End its command and start a new session"
+err_extend_refused = "the session refused the extension ({{.Value}}); the expiry was not changed"
 err_invalid_id = "invalid ID: {{.ID}}"
 err_id_matches = "ID '{{.ID}}' matches {{.Count}} sessions (see: se-env cache list)"
 err_auth_failed_nothing = "authentication failed; nothing was deleted"
@@ -224,6 +264,7 @@ usage_rm = "usage: se-env rm <profile> <KEY> [<KEY>...]  or  se-env rm --all <pr
 usage_rm_all = "usage: se-env rm --all <profile>  (no key names with --all)"
 usage_rm_profile = "usage: se-env rm-profile [--force] <profile>"
 usage_cache = "usage: se-env cache [info | list | rm <ID>... | rm --current | rm --all]"
+usage_session_extend = "usage: se-env session extend <duration>   (e.g. 1h; at most 24h from now)"
 usage_cache_rm = "usage: se-env cache rm <ID>... | --current | --all   (IDs: se-env cache list)"
 usage_destroy = "usage: se-env destroy   (no options; it always asks)"
 usage_rekey = "usage: se-env rekey   (no options)"
@@ -268,6 +309,13 @@ auth_do_rm_profile = "delete it with its {{.Count}} key(s)"
 auth_do_destroy = "erase for good (se-env destroy)"
 auth_target_rekey = "profile '{{.Profile}}' (with the old key)"
 auth_do_rekey = "encrypt it again to the new key (se-env rekey)"
+# session extend: the session's own process shows this dialog. Value is the
+# expiry now, Expires the one after approval.
+auth_target_session = "the session of {{.Cmd}}"
+auth_do_extend = "move its expiry from {{.Value}} to {{.Expires}} (se-env session extend)"
+auth_reason_extend = "After approval: until {{.Expires}}, programs in the session can use {{.Scope}} without Touch ID (a profile not yet cached asks once)"
+auth_extend_scope_all = "every profile"
+auth_extend_scope_only = "the profiles {{.Profiles}}"
 # ---- results ----
 msg_initialized = "initialized: {{.Home}}"
 msg_set = "set {{.Profile}}/{{.Key}}"
@@ -295,6 +343,8 @@ msg_no_profiles = "(no profiles yet: se-env set <profile> <KEY>)"
 msg_session_started = "session started (expires {{.Expires}}, scope {{.Scope}}). The cache is kept in memory only and ends with the command"
 msg_no_session = "no active session"
 msg_locked = "session cache cleared (the next use asks for Touch ID again)"
+msg_session_extended = "session extended: expires {{.Expires}} ({{.Remaining}})"
+msg_session_extended_capped = "session extended: expires {{.Expires}} ({{.Remaining}}). A session lasts at most 24 hours from now, so this is less than you asked for"
 
 msg_cache_removed = { one = "ended {{.Count}} session (it asks for Touch ID every time from now on)", other = "ended {{.Count}} sessions (they ask for Touch ID every time from now on)" }
 
@@ -379,6 +429,7 @@ comp_opt_ttl = "lifetime (default 30m, at most 24h)"
 comp_opt_only = "profiles that may be cached (comma separated)"
 comp_opt_dashdash = "the command to start follows (default: your shell)"
 comp_session_status = "show this session"
+comp_session_extend = "move this session's expiry later (Touch ID)"
 comp_cache_info = "this session's cache"
 comp_cache_list = "every running session"
 comp_cache_rm = "end sessions (Touch ID)"
@@ -388,11 +439,102 @@ comp_ttl_15m = "15 minutes"
 comp_ttl_30m = "30 minutes (default)"
 comp_ttl_1h = "1 hour"
 comp_ttl_2h = "2 hours"
+comp_ttl_3h = "3 hours"
 comp_tag_command = "se-env command"
 comp_tag_profile = "profile"
 comp_tag_key = "key"
 comp_tag_cache = "session"
 comp_session_desc = "{{.Cmd}} scope {{.Scope}}"
+
+
+# ---- SSH hosts (host, ssh, sshm, ssh-mcp) ----
+usage_host = "usage: se-env host add | ls | rm | sync | setup   (see: se-env help)"
+usage_host_add = "usage: se-env host add <profile> <alias> --host <value|@KEY> [--user <value|@KEY>] [--port <value|@KEY>] [--jump <value|@KEY>] [--tags a,b] [--pass-key <KEY> | --ask-pass] [--key-key <KEY> | --key-file <path>]"
+usage_host_ls = "usage: se-env host ls [<profile>] [--json]"
+usage_host_rm = "usage: se-env host rm <profile> <alias>"
+usage_host_sync = "usage: se-env host sync   (no arguments)"
+usage_host_setup = "usage: se-env host setup [--include | --no-include]"
+usage_ssh_batch = "usage: se-env __ssh-batch <profile> <alias> <command>   (used by se-env ssh-mcp)"
+usage_ssh_mcp = "usage: se-env ssh-mcp [--only <profile>,<profile>...]"
+err_host_alias = "invalid host alias: {{.Alias}} (letters, digits and . _ -; it must start with a letter, digit or _)"
+err_host_field = "invalid {{.Field}}: {{.Value}} (a literal without spaces, quotes, % or #, or @KEY for a key of the profile)"
+err_host_alias_taken = "the alias {{.Alias}} is already defined in profile {{.Profile}}; an alias must be unique across profiles (remove it there first: se-env host rm {{.Profile}} {{.Alias}})"
+err_host_ambiguous = "the alias {{.Alias}} is defined in more than one profile; remove all but one with se-env host rm (see: se-env host ls)"
+err_host_missing_ref = "host {{.Alias}} refers to {{.Key}}, which profile {{.Profile}} does not have (add it with: se-env set {{.Profile}} {{.Key}})"
+err_host_bad_value = "host {{.Alias}} in profile {{.Profile}}: the value of its {{.Field}} cannot be used (spaces, quotes, % or # are not allowed)"
+err_host_ref_public = "{{.Key}} in profile {{.Profile}} is a public value; a password or a private key must be a secret (set it again without --public)"
+err_host_key_exists = "{{.Key}} already exists in profile {{.Profile}} and is not this host's own key; use it with --pass-key/--key-key {{.Key}}, or remove it first"
+err_host_not_found = "no host {{.Alias}} in profile {{.Profile}} (see: se-env host ls)"
+err_host_key_invalid = "the private key of this host cannot be read (it must be an unencrypted OpenSSH or PEM key; register it again with --key-file)"
+err_key_file = "cannot read a private key from {{.Path}} (wrong passphrase, or not a private key)"
+err_helper = "cannot create the helper {{.Path}}: {{.Detail}}"
+err_ssh_not_found = "ssh was not found in an absolute directory of PATH (the se-env shim does not count)"
+err_ssh_too_old = "{{.Path}} is too old: passwords need OpenSSH 8.4 or later (SSH_ASKPASS_REQUIRE)"
+err_ssh_not_registered = "{{.Alias}} is not a host registered with se-env (see: se-env host ls)"
+err_sshm_not_found = "sshm was not found in PATH. Install it first (https://github.com/Gu1llaum-3/sshm, e.g. brew install Gu1llaum-3/sshm/sshm)"
+label_ssh_password = "the SSH password of {{.Alias}} ({{.Profile}})"
+label_key_passphrase = "the passphrase of {{.Path}} (asked once; the key is stored without it, encrypted by se-env)"
+auth_target_host = "SSH host {{.Alias}} in profile '{{.Profile}}'"
+auth_do_host_add = "save the host definition (the profile is read to encrypt it again)"
+auth_do_host_rm = "delete the host definition and the password and key that host add created for it"
+auth_do_ssh_login = "log in with ssh (the password or key goes to ssh only)"
+auth_do_ssh_cmd = "run \"{{.Cmd}}\" with ssh (the password or key goes to ssh only)"
+auth_do_ssh_ai = "run \"{{.Cmd}}\" with ssh for an AI agent (se-env ssh-mcp)"
+auth_cmd_cut = { one = " … ({{.Count}} more character is not shown)", other = " … ({{.Count}} more characters are not shown)" }
+auth_kind_password = "password"
+auth_kind_key = "key"
+word_hidden = "(secret)"
+col_alias = "alias"
+col_profile = "profile"
+col_host = "host"
+col_user = "user"
+col_port = "port"
+col_auth = "auth"
+col_jump = "jump"
+col_tags = "tags"
+msg_no_hosts = "(no SSH hosts yet: se-env host add <profile> <alias> --host <address> ...)"
+msg_host_added = "added host {{.Alias}} to {{.Profile}} ({{.Key}})"
+msg_host_updated = "updated host {{.Alias}} in {{.Profile}} ({{.Key}})"
+msg_host_removed = "removed host {{.Alias}} from {{.Profile}} ({{.Keys}})"
+msg_host_synced = "ssh config for the registered hosts: {{.Path}}"
+msg_helpers_ready = "helpers: {{.Askpass}} (SSH_ASKPASS), {{.Shim}} (ssh for sshm)"
+msg_include_present = "{{.Path}} already includes it"
+msg_include_added = "added the Include line to {{.Path}} (the old file is {{.Path}}.se-env.bak)"
+confirm_include = "Add \"{{.Line}}\" at the top of {{.Path}} so that ssh and sshm know the registered hosts?"
+hint_include = "not changed: {{.Path}}. To let ssh and sshm see the registered hosts, add this line at its top: {{.Line}}"
+hint_sshm_include = "{{.Path}} does not include the registered hosts yet, so sshm does not list them (run: se-env host setup)"
+warn_sshm_override = "{{.Path}}: {{.Field}} {{.Value}} of {{.Alias}} is not used: se-env ssh connects with the registered value ({{.Real}}). To change it, replace the definition: se-env host add {{.Profile}} {{.Alias}} ..."
+msg_host_setup_next = """Next:
+  se-env sshm                         sshm, with every ssh going through se-env
+  se-env ssh <alias> [command]        ssh for a registered host
+  For Claude Code (MCP):  claude mcp add se-env-ssh -- {{.Self}} ssh-mcp
+  (add --only <profile> after ssh-mcp to expose only some profiles)"""
+msg_ssh_passthrough = "{{.Alias}} is registered, but {{.Reason}} was given: running ssh without se-env (no password or key from se-env)"
+warn_host_duplicates = "aliases defined in more than one profile (ssh, sshm and the MCP server ignore them): {{.Aliases}}"
+warn_host_sync = "could not update {{.Path}}: {{.Detail}}"
+comp_cmd_host = "SSH hosts: add, ls, rm, sync, setup"
+comp_cmd_ssh = "ssh to a registered host (password / key from the profile)"
+comp_cmd_sshm = "run sshm with every ssh going through se-env"
+comp_cmd_ssh_mcp = "MCP server (stdio) that runs commands on registered hosts"
+comp_host_add = "add or update a host (Touch ID for an existing profile)"
+comp_host_ls = "list hosts (no Touch ID)"
+comp_host_rm = "remove a host and the keys host add created for it (Touch ID)"
+comp_host_sync = "rewrite the ssh config of the registered hosts"
+comp_host_setup = "create the helpers and add the Include line (once)"
+comp_opt_host = "address (a literal or @KEY)"
+comp_opt_user = "user (a literal or @KEY)"
+comp_opt_port = "port (a literal or @KEY)"
+comp_opt_jump = "ProxyJump host (a literal or @KEY)"
+comp_opt_tags = "tags, comma separated"
+comp_opt_pass_key = "key of the profile that holds the password"
+comp_opt_ask_pass = "ask for the password (hidden) and store it in the profile"
+comp_opt_key_key = "key of the profile that holds the private key"
+comp_opt_key_file = "import a private key file into the profile"
+comp_opt_json = "print JSON"
+comp_opt_include = "add the Include line without asking"
+comp_opt_no_include = "do not touch the ssh config"
+comp_opt_only_mcp = "profiles the MCP server may use (comma separated)"
+comp_tag_host = "SSH host"
 
 # ---- Sessions of applications, unlock ----
 err_unlock_no_session = "There is no session to open here. In an application, register it first: se-env app add <app> <profile>... In a shell, start one with se-env session"
@@ -403,7 +545,7 @@ err_app_not_registered = "'{{.Name}}' matches {{.Count}} registered applications
 err_invalid_app_ttl = "Invalid --ttl value: {{.Value}} (examples: 30m, 1h; at most 8h for an application)"
 usage_unlock = "Usage: se-env unlock   (no options)"
 usage_app = "Usage: se-env app [list | add [--ttl 1h] <app> <profile>... | rm <app>]"
-auth_target_session = "this session (nothing is decrypted now)"
+auth_target_unlock = "this session (nothing is decrypted now)"
 auth_do_unlock = "open the session again (se-env unlock)"
 auth_do_open_app = "open the session of the application {{.App}} ({{.Path}})"
 auth_do_app_add = "register the application {{.App}} ({{.Path}}): from now on one approval lets everything it starts read them for {{.Minutes}} minutes"

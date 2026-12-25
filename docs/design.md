@@ -145,6 +145,9 @@ sequenceDiagram
 | `vault/<profile>.public` | Copy of the profile's public values (§3), for display. Present only when the profile has public values | **Plaintext**. Only values saved with `--public` |
 | `vault/.<profile>.lock` | Empty lock file, so two commands never rewrite the same profile at once | No |
 | `run/<id>.sock` | AF_UNIX socket of a running session (§5) | No. Nothing secret is written to disk |
+| `run/<id>.ask`, `run/<id>.agt` | sockets of a running `se-env ssh`: the askpass broker and the key agent ([ssh.md](ssh.md) §4) | No |
+| `ssh/config` | ssh config of the registered SSH hosts, generated from the copies of public values ([ssh.md](ssh.md) §2) | **Plaintext**, hints only |
+| `bin/se-env-askpass`, `shim/ssh` | se-env under other names: the askpass helper and the ssh that sshm finds ([ssh.md](ssh.md)) | No |
 | `apps.json` | Registered applications: path, profiles, TTL (§5, macOS) | No |
 | `vault/.<id>.bundle` | File keys of an application's profiles (§5, macOS) | Encrypted to the same key as the profiles |
 
@@ -228,7 +231,7 @@ se-env uses the decrypted profile as follows:
 | Command | What happens with the decrypted profile |
 |---|---|
 | `get` | prints one value |
-| `exec` | starts the command with every key added to its environment |
+| `exec` | starts the command with every key added to its environment, except `SSHPASS_*` and `SSHKEY_*`, the SSH passwords and keys that `host add` stores ([ssh.md](ssh.md) §2) |
 | `header` | prints `{"<name>":"<prefix><value>"}` (as JSON) |
 | `set` / `rm` on an existing profile | changes the pairs and encrypts again (§3) |
 | `ls --verify` | shows the key names and public values actually in the profile, and rewrites the key-name index and the copy of public values. Always uses the key |
@@ -265,9 +268,23 @@ The `se-env session` process stays alive while `<command>` runs and acts as an *
    - decrypts with the key (§4). This is where you are asked.
    - hands the agent the plaintext and the SHA-256 of the `vault/<profile>.age` it decrypted.
 4. Later requests are answered from memory. Each time, the agent hashes the current `vault/<profile>.age`. If the file changed, the agent wipes its copy and se-env decrypts again with the key. `set` through se-env updates what is already cached; it never adds a profile this session has not decrypted.
-5. The TTL and scope live in the agent and cannot be changed once the session has started.
+5. The TTL and scope live in the agent. The scope cannot be changed once the session has started; the expiry can only be moved later, with your user presence (below).
    - `--ttl` (default 30 minutes, at most 24 hours) counts real time, including time the PC is asleep. When it expires, the agent wipes the decrypted profiles and answers no request for one. `se-env unlock` opens the session again (below).
    - `--only` is checked by the agent on every request. Other profiles ask for user presence every time.
+   - `se-env session extend <duration>`, run by a member of the session, moves the expiry later by `<duration>` (same syntax as `--ttl`).
+     - The client only sends the request. The **agent** decides and shows the user presence prompt in its own process (the same check as in §6). A check in the client would not help: any member could write the request to the socket itself.
+     - The agent checks membership again when the request arrives, not only when the connection was accepted: a process that has left the session's tree since it connected is refused.
+     - The new expiry is at most 24 hours from the moment of the request.
+     - The agent refuses without a prompt:
+       - a process that is not a member (or no longer is)
+       - a session that is already over
+       - an extension while another one, or `se-env unlock`, is waiting for you
+       - the session of an application, which has its own limit (below)
+       - an invalid request: a duration of 0 or less or of more than 24 hours, or a request on a connection that holds a profile lock
+       - an extension that would add less than 1 minute because of the 24-hour limit
+     - The prompt is written by the agent: who asks (the process that wrote the request, named like the others by what it was started as, and the processes that led to it), the session (command and PID), the expiry before and after, and which profiles stay usable without a prompt (`--only`, or every profile).
+     - The expiry shown in the prompt is the one applied. If the session ends or reaches its old expiry while the prompt is on screen, nothing changes. An expired session is opened again with `se-env unlock` (below).
+     - Cached profiles stay cached.
 6. The cache also ends when:
    - `<command>` exits (the agent wipes its memory and exits)
    - you run `se-env lock` (the cache is dropped; the session continues)
@@ -278,7 +295,7 @@ The `se-env session` process stays alive while `<command>` runs and acts as an *
 
 ### Opening a session again
 
-`se-env unlock` asks the agent to open the session for another TTL. The agent does not take the caller's word for anything: it uses the key itself, which asks for user presence, and only then sets the new expiry. The scope and the length of the TTL stay as they were.
+`se-env unlock` asks the agent to open the session for another TTL. The agent does not take the caller's word for anything: it uses the key itself, which asks for user presence, and only then sets the new expiry. The scope and the length of the TTL stay as they were, and an expiry that `session extend` moved further away is not brought forward.
 
 Every use of the key asks once, and every profile is a file of its own. To need only one approval, the agent keeps a **bundle** when it wipes its memory: the age file keys of the profiles it held, encrypted to the public key from `identity.txt`. Decrypting the bundle is one use of the key, and the file keys then open the profiles. A file key opens only the ciphertext it was made for, which age verifies through the header MAC, so a profile that changed in the meantime, or a forged bundle, leads to a normal decryption with its own prompt.
 
@@ -326,7 +343,7 @@ What is specific to each OS is in §10 of the [macOS](macos.md) document and §1
 - Other PCs and other users: the key is bound to the PC, and only you can write to the files in the home; se-env stops otherwise.
 - Unattended use outside a session: a process running as you can start se-env, but every decryption shows an OS prompt that you can refuse.
 - Processes outside a session: the session cache is in the agent's memory and is handed only to members of the session. There is no key in the environment and no cache file, so reading other processes' environments or the files in `run` yields nothing.
-- Session limits: the TTL and `--only` live in the agent. A process in the session cannot extend or widen them without your user presence.
+- Session limits: the TTL and `--only` live in the agent. A process in the session cannot widen `--only`, and can extend the TTL or open the session again only through a user presence prompt that the agent shows itself (§5), never beyond 24 hours from now.
 - Tampering with ciphertext: age detects changes to the header and the payload; a modified file fails to decrypt.
 - Swapping the public key: a profile's only recipient is the key derived from `identity.txt`. Adding files cannot add recipients.
 - Where a secret is sent: public values such as URLs reach commands only from the encrypted profile, never from the plaintext copy, so editing the copy cannot redirect a token. The edit is found at the next decryption, and se-env reports it, runs nothing, and exits with status 3 (§3).
