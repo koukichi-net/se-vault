@@ -69,6 +69,8 @@ help = '''se-env {{.Version}} — Windows Hello（TPM）で保護したAPIキー
                                 例: se-env session --only work -- claude
   session status                cache と同じ（今のセッションの情報）
   lock                          今のセッションのキャッシュを消す（次の利用で再び Touch ID）
+  unlock                        期限が切れたセッションを再開、または延長する（Touch ID 1回）。
+                                動いているコマンドを起動し直す必要はない
 
   仕組み: 復号した内容は se-env session のプロセスが自分のメモリにだけ持つ。ディスクには
   書かず、環境変数にも鍵を入れない（SE_ENV_SESSION はセッションの ID だけ）。

@@ -222,6 +222,8 @@ Windows では、昇格していないプログラムでも、同じユーザー
 
 セッションの中でそのまま使えることを、Git for Windows の `sh`、cmd、PowerShell、Node.js、Claude Code で確かめました。子プロセスを `CREATE_BREAKAWAY_FROM_JOB` で起動するプログラムは、セッションの中では起動に失敗します。Windows が別に起動するプログラムは Job に入りません。セッションの中から Windows Terminal の新しいウィンドウを開くと、その中のシェルはセッションの外になります。Windows Terminal ではタブの中で `se-env session` を起動してください。
 
+アプリのセッション（`se-env app`）は Windows では使えません。`se-env unlock` は `se-env session` の中で使えます。
+
 ## 12. 使える場面と、鍵を失う操作
 
 - Hello の確認は PC の前でサインインしているデスクトップにしか出ません。SSH の中では確認の要らない操作（`list`、`ls`、公開鍵を求めること）だけが動きます。リモートデスクトップの中では鍵の作成も復号も `0x80090010`（アクセス拒否）で失敗します。

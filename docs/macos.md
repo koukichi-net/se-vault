@@ -172,6 +172,15 @@ After approval: the session of claude (PID 4242) keeps this whole profile until 
 Authenticate only if you expected this request.
 ```
 
+For a registered application ([design.md](design.md) §5) and for `se-env unlock`, the agent asks, and the dialog describes the session instead of a single command:
+
+```text
+Requested by: Claude › claude › sh › se-env
+Target: every key in profile 'work, personal'
+Action: open the session of the application Claude (/Applications/Claude.app)
+After approval: every program started from Claude can use this session without Touch ID until 15:30
+```
+
 - The first line ("“age-plugin-se” is trying to …") is written by macOS and follows the macOS language setting.
 - "Requested by" shows the application bundle name for a program inside one, otherwise the name the program was started as.
 - The plugin uses the text only when its parent process is the `se-env` in its own directory (it compares the executables' real paths with `proc_pidpath`). A program that starts the plugin directly gets macOS's default dialog.
@@ -193,6 +202,10 @@ On every connection the agent asks the kernel for the peer's user and process ID
 
 A process whose ancestors have all exited (a daemon re-parented to launchd) no longer belongs to the session.
 
+In the session of an application, `<command>` is the application's main process: the outermost ancestor whose program file, as the kernel reports it (`proc_info`, not the path the process itself could change), is directly in `Contents/MacOS` of the registered bundle. The agent also compares that process's start time on every request. A client accepts the agent only if its program file is the same se-env.
+
+Programs an application starts outside its own process tree, such as a daemon re-parented to launchd, are not members and ask every time.
+
 ## 10. Limits specific to macOS
 
 In addition to [design.md](design.md) §7:
@@ -212,4 +225,4 @@ As in §3, `go mod verify` checks every Go module (the age library included) aga
 - Go modules: `go get <module>@<version>` and `go mod tidy` update `go.mod` and `go.sum`. Review the changes (especially to `filippo.io/age`) before rebuilding.
 - age-plugin-se: change the commit hash in the commands of §3. Read the upstream changes first, especially anything about the identity or recipient formats. If the patch no longer applies, redo `patches/age-plugin-se-reason.patch` against the new commit.
 
-Rebuilding replaces only the binaries, never your key or vault. Before you rely on a new version, check that `se-env get` still decrypts an existing profile.
+Run `se-env cache rm --all` before you replace the program, so that no agent of the old version keeps running. Rebuilding replaces only the binaries, never your key or vault. Before you rely on a new version, check that `se-env get` still decrypts an existing profile.

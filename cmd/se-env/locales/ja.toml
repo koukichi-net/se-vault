@@ -71,6 +71,8 @@ se-env {{.Version}} — Secure Enclave（Touch ID）で保護したAPIキーを�
                                 例: se-env session --only work -- zsh
   session status                cache と同じ（今のセッションの情報）
   lock                          今のセッションのキャッシュを消す（次の利用で再び Touch ID）
+  unlock                        期限が切れたセッションを再開、または延長する（Touch ID 1回）。
+                                動いているコマンドを起動し直す必要はない
 
   仕組み: 復号した内容は se-env session のプロセスが自分のメモリにだけ持つ。ディスクには
   書かず、環境変数にも鍵を入れない（SE_ENV_SESSION はセッションの ID だけ）。
@@ -81,6 +83,19 @@ se-env {{.Version}} — Secure Enclave（Touch ID）で保護したAPIキーを�
   注意: cmd の配下で起動したプログラムは、どれも Touch ID なしで値を読める。
   セッションで起動したツールやエージェントも、あなたの確認なしに鍵を使えるようになる。
   必要なプロファイルだけ --only で許可し、期限は短めにすること。
+
+アプリ（Claude や VS Code から起動したもの全体で、Touch ID を1回にする）
+  app add [--ttl 1h] <アプリ> <profile>...
+                                アプリを登録する。そのアプリの中で最初にどれかのプロファイルを使うと
+                                Touch ID を1回求め、登録したすべてを期限まで開く（既定 1h、最長 8h）。
+                                期限が切れたら、次の利用か unlock で再び1回求める
+                                例: se-env app add Claude work
+                                    se-env app add "Visual Studio Code" work
+  app list                      登録済みのアプリを一覧
+  app rm <アプリ>               登録を解除し、セッションも終了する
+  注意: 開いている間は、そのアプリから起動したすべてのプログラムが、確認なしに値を読めます。
+  拡張機能、統合ターミナル、AI エージェントも含みます。set と削除では必ず Touch ID を求めます。
+  アプリを終了するとセッションも終わります。
 
 キャッシュの確認・削除
   cache                         このセッションのキャッシュ情報（ID、起動コマンド、期限、対象、
@@ -378,3 +393,30 @@ comp_tag_key = "キー"
 comp_tag_cache = "セッション"
 comp_session_desc = "{{.Cmd}} 対象 {{.Scope}}"
 
+# ---- アプリのセッション、再開 ----
+err_unlock_no_session = "ここで開けるセッションがありません。アプリの中なら、先に se-env app add <アプリ> <profile>... で登録してください。シェルなら se-env session で始めてください"
+err_apps_file = "{{.Path}} を読み取れません。直すか、削除してアプリを登録し直してください"
+err_app_unsupported = "アプリのセッションは macOS でだけ使えます"
+err_app_not_found = "アプリが見つかりません: {{.Name}}（Claude のような名前か、.app のパスを指定してください）"
+err_app_not_registered = "'{{.Name}}' に一致する登録済みのアプリが {{.Count}} 件あります（se-env app list で確認）"
+err_invalid_app_ttl = "--ttl の値が正しくありません: {{.Value}}（例: 30m, 1h。アプリでは最長 8h）"
+usage_unlock = "使い方: se-env unlock   （オプションなし）"
+usage_app = "使い方: se-env app [list | add [--ttl 1h] <アプリ> <profile>... | rm <アプリ>]"
+auth_target_session = "このセッション（いまは何も復号しない）"
+auth_do_unlock = "セッションを再開する（se-env unlock）"
+auth_do_open_app = "アプリ {{.App}}（{{.Path}}）のセッションを開く"
+auth_do_app_add = "アプリ {{.App}}（{{.Path}}）を登録する。以後は1回の許可で、アプリから起動したすべてのプログラムが {{.Minutes}} 分間読めるようになる"
+auth_reason_open = "許可後: {{.Who}} から起動したすべてのプログラムが、{{.Expires}} まで Touch ID なしでこのセッションを使える"
+msg_session_expired = "セッションの期限が切れています。再開するには: se-env unlock"
+msg_unlocked = "セッションを開きました（期限 {{.Expires}}、対象 {{.Scope}}）"
+msg_app_add_prompts = "登録のときだけ、プロファイルごとに合計 {{.Count}} 回 Touch ID を求めます。以後は1回でまとめて開けます"
+msg_app_added = "登録しました: {{.App}}（{{.Path}}）、対象 {{.Scope}}、1回の Touch ID で {{.Minutes}} 分。セッションが開いている間は、このアプリから起動したすべてのプログラムが値を読めます"
+msg_app_removed = "登録を解除しました: {{.App}}。セッションも終了し、以後は復号のたびに Touch ID を求めます"
+app_none = "登録されているアプリはありません（se-env app add <アプリ> <profile>...）"
+app_item = "{{.App}}  （{{.Path}}）  対象 {{.Scope}}、1回の Touch ID で {{.Minutes}} 分"
+comp_cmd_unlock = "セッションを再開・延長（Touch ID）"
+comp_cmd_app = "1回の Touch ID をアプリ全体で使うための登録（add / list / rm）"
+comp_app_add = "アプリを登録（Touch ID）"
+comp_app_list = "登録済みのアプリを一覧"
+comp_app_rm = "登録を解除してセッションを終了"
+comp_opt_app_ttl = "1回の Touch ID の有効時間（既定 1h、最長 8h）"

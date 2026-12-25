@@ -249,6 +249,19 @@ func procName(pid int) (ppid int, name string, ok bool) {
 	return ppid, name, true
 }
 
+func procExe(pid int) string {
+	exe, err := winProcImage(pid)
+	if err != nil {
+		return ""
+	}
+	return exe
+}
+
+// appSessions: only the macOS version has sessions for applications.
+const appSessions = false
+
+func detach(*exec.Cmd) {}
+
 // ---- sessions ----------------------------------------------------------------
 
 // sessionSys: the job object the agent created and joined before it started

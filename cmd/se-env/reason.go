@@ -30,19 +30,24 @@ func (a *app) want(target, action string) { a.target, a.purpose = target, action
 // authReason is the text of the Touch ID dialog. s is the session that will
 // keep the decrypted profile, or nil.
 func (a *app) authReason(s *session) string {
+	sess := ""
+	if s != nil {
+		sess = "\n" + a.t.S("auth_reason_session",
+			"Cmd", a.cmdText(s.info, " "), "Expires", time.Unix(s.info.Exp, 0).Format("15:04"))
+	}
+	return a.reasonText(callerChain(os.Getppid()), a.target, a.purpose, sess)
+}
+
+// reasonText fills in the dialog's template. after is empty or a line,
+// starting with a line break, that says what the approval leads to.
+func (a *app) reasonText(chain, target, action, after string) string {
 	or := func(v string) string {
 		if v == "" {
 			return "?"
 		}
 		return v
 	}
-	sess := ""
-	if s != nil {
-		sess = "\n" + a.t.S("auth_reason_session",
-			"Cmd", a.cmdText(s.info, " "), "Expires", time.Unix(s.info.Exp, 0).Format("15:04"))
-	}
-	r := a.t.S("auth_reason", "Chain", callerChain(os.Getppid()),
-		"Target", or(a.target), "Action", or(a.purpose), "Session", sess)
+	r := a.t.S("auth_reason", "Chain", chain, "Target", or(target), "Action", or(action), "Session", after)
 	if len(r) > maxReason {
 		r = strings.ToValidUTF8(r[:maxReason-len("…")], "") + "…"
 	}
@@ -51,9 +56,13 @@ func (a *app) authReason(s *session) string {
 
 // withReason runs f (which starts the plugin) with the dialog text in the
 // environment, and takes it out again so no command started later sees it.
-func (a *app) withReason(s *session, f func() error) error {
+func (a *app) withReason(s *session, f func() error) error { return withText(a, a.authReason(s), f) }
+
+// withText is withReason for a text that is already made. A variable so the
+// tests can count the dialogs.
+var withText = func(a *app, text string, f func() error) error {
 	platformTick()
-	os.Setenv(reasonEnv, a.authReason(s))
+	os.Setenv(reasonEnv, text)
 	defer os.Unsetenv(reasonEnv)
 	return f()
 }
@@ -63,6 +72,14 @@ func (a *app) withReason(s *session, f func() error) error {
 // processes were started as. Any program running as this user can choose its
 // own name, so they tell the user who is asking, not prove it.
 func callerChain(pid int) string {
+	if c := processChain(pid); c != "" {
+		return c + " › se-env"
+	}
+	return "?"
+}
+
+// processChain is the chain that ends with pid itself, "" if there is none.
+func processChain(pid int) string {
 	const maxDepth = 8
 	var names []string
 	for len(names) < maxDepth && pid > 1 {
@@ -74,16 +91,16 @@ func callerChain(pid int) string {
 		pid = ppid
 	}
 	if len(names) == 0 {
-		return "?"
+		return ""
 	}
-	out := make([]string, 0, len(names)+2)
+	out := make([]string, 0, len(names)+1)
 	if pid > 1 { // more ancestors than shown
 		out = append(out, "…")
 	}
 	for i := len(names) - 1; i >= 0; i-- {
 		out = append(out, names[i])
 	}
-	return strings.Join(append(out, "se-env"), " › ")
+	return strings.Join(out, " › ")
 }
 
 // displayName turns an executable path into the name shown in the dialog.

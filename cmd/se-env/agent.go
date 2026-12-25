@@ -18,7 +18,12 @@ import (
 //   - run as the same user, and
 //   - descend from the session's command (checked through the kernel's
 //     process table, so it cannot be claimed by setting a variable).
-// Lifetime (TTL) and scope (--only) are held and enforced by the agent.
+// Lifetime (TTL) and scope (--only) are held and enforced by the agent. After
+// the TTL nothing is served until a member asks to open the session again and
+// the user approves it: the agent itself asks for Touch ID (open).
+//
+// The session of an application (appsession.go) uses the same agent in a
+// process of its own. There the agent does every decryption itself.
 
 const (
 	maxMessage   = 32 << 20 // bytes per connection
@@ -27,10 +32,11 @@ const (
 )
 
 type request struct {
-	Op      string `json:"op"` // status | acquire | put | forget | lock | end
+	Op      string `json:"op"` // status | acquire | put | forget | lock | end | open
 	Profile string `json:"profile,omitempty"`
 	Sum     string `json:"sum,omitempty"`  // SHA-256 of the vault file the data came from
 	Data    []byte `json:"data,omitempty"` // decrypted profile
+	Key     []byte `json:"key,omitempty"`  // age file key of that vault file
 }
 
 type response struct {
@@ -39,6 +45,8 @@ type response struct {
 	Sum  string       `json:"sum,omitempty"` // with a hit: SHA-256 of the vault file the data came from
 	Data []byte       `json:"data,omitempty"`
 	Info *sessionInfo `json:"info,omitempty"`
+
+	Denied bool `json:"denied,omitempty"` // the agent asked for Touch ID and did not get it
 }
 
 type cachedInfo struct {
@@ -49,7 +57,8 @@ type cachedInfo struct {
 type sessionInfo struct {
 	ID     string       `json:"id"`
 	Cmd    string       `json:"cmd"`
-	Pid    int          `json:"pid"` // the agent (se-env session) process
+	App    string       `json:"app,omitempty"` // the application's path, for an application's session
+	Pid    int          `json:"pid"`           // the agent (se-env session) process; the application for its session
 	Start  int64        `json:"start"`
 	Exp    int64        `json:"exp"`
 	Only   []string     `json:"only,omitempty"`
@@ -60,7 +69,13 @@ type sessionInfo struct {
 type cacheEntry struct {
 	sum  string
 	data []byte // sealed (sealSecret): on Windows encrypted while it is not being served
+	key  []byte // sealed like data; nil after a save
 	at   time.Time
+}
+
+func (e *cacheEntry) wipe() {
+	wipe(e.data)
+	wipe(e.key)
 }
 
 type agent struct {
@@ -70,13 +85,22 @@ type agent struct {
 	sys        sessionSys // how members are recognised (sys_*.go)
 	only       []string
 	cmd        string
+	ttl        time.Duration
 	start, exp time.Time // exp carries no monotonic reading: sleep counts towards the TTL
+	app        *appReg   // set for the session of an application
+	root       int       // app only: the application's process...
+	rootStart  time.Time // ...and when it started, so a reused pid is not taken for it
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
 	locks   map[string]chan struct{}
 	closed  bool
 	done    chan struct{}
+
+	names       []string // profiles the session held when it was last wiped (open)
+	bundle      *bundle  // their file keys, encrypted to the Secure Enclave key
+	flight      *flight  // an open that is asking for Touch ID now
+	deniedUntil time.Time
 }
 
 func (a *app) sockPath(id string) string { return filepath.Join(a.runDir, id+".sock") }
@@ -84,12 +108,15 @@ func (a *app) sockPath(id string) string { return filepath.Join(a.runDir, id+".s
 // newAgent creates the listening socket under a temporary name. Nothing can
 // reach it until serve() publishes it.
 func (a *app) newAgent(ttl time.Duration, only []string, cmdName string) (*agent, error) {
+	return a.newAgentID(randomHex(8), ttl, only, cmdName)
+}
+
+func (a *app) newAgentID(id string, ttl time.Duration, only []string, cmdName string) (*agent, error) {
 	if err := secureDir(a.runDir); err != nil {
 		return nil, err
 	}
 	os.RemoveAll(filepath.Join(a.runDir, "sessions")) // on-disk caches of se-env 0.4 and earlier
-	id := randomHex(8)
-	ag := &agent{a: a, id: id, path: a.sockPath(id), only: only, cmd: cmdName,
+	ag := &agent{a: a, id: id, path: a.sockPath(id), only: only, cmd: cmdName, ttl: ttl,
 		entries: map[string]*cacheEntry{}, locks: map[string]chan struct{}{}, done: make(chan struct{})}
 	if len(ag.path) > sockPathMax {
 		return nil, a.fail("err_socket_path", "Path", ag.path)
@@ -153,10 +180,19 @@ func (ag *agent) acceptLoop() {
 func (ag *agent) expiryLoop() {
 	for {
 		platformTick()
-		left := time.Until(ag.exp)
-		if left <= 0 {
-			ag.shutdown()
+		if ag.app != nil && (!ag.rootAlive() || ag.idle()) {
+			ag.shutdown() // the next se-env in the application starts a new agent
 			return
+		}
+		ag.mu.Lock()
+		left := time.Until(ag.exp)
+		expired := left <= 0 && len(ag.entries) > 0
+		ag.mu.Unlock()
+		if expired {
+			ag.wipeAll()
+		}
+		if left <= 0 {
+			left = 5 * time.Second
 		}
 		select {
 		case <-ag.done:
@@ -166,7 +202,7 @@ func (ag *agent) expiryLoop() {
 	}
 }
 
-// shutdown ends the session: the cache is wiped and the socket disappears.
+// shutdown ends the session for good: the cache is wiped and the socket disappears.
 // The command keeps running; se-env inside it asks for Touch ID again.
 func (ag *agent) shutdown() {
 	ag.mu.Lock()
@@ -185,9 +221,41 @@ func (ag *agent) shutdown() {
 
 func (ag *agent) wipeAllLocked() {
 	for p, e := range ag.entries {
-		wipe(e.data)
+		e.wipe()
 		delete(ag.entries, p)
 	}
+}
+
+// wipeAll drops every decrypted profile. What stays is their names and their
+// file keys, encrypted to the Secure Enclave key: `se-env unlock` gets them
+// back with one Touch ID.
+func (ag *agent) wipeAll() {
+	ag.mu.Lock()
+	keys := map[string][]byte{}
+	var names []string
+	for p, e := range ag.entries {
+		names = append(names, p)
+		if k, ok := openSecret(e.key); ok && len(k) == fileKeySize {
+			keys[e.sum] = k
+		}
+	}
+	ag.wipeAllLocked()
+	if len(names) > 0 {
+		sort.Strings(names)
+		ag.names, ag.bundle = names, nil
+	}
+	ag.mu.Unlock()
+	if ag.app != nil || len(names) == 0 { // an application's bundle is a file
+		wipeKeys(keys)
+		return
+	}
+	b := ag.a.newBundle(keys)
+	wipeKeys(keys)
+	ag.mu.Lock()
+	if ag.bundle == nil {
+		ag.bundle = b
+	}
+	ag.mu.Unlock()
 }
 
 func (ag *agent) over() bool {
@@ -245,6 +313,9 @@ func (ag *agent) info(member bool) *sessionInfo {
 	defer ag.mu.Unlock()
 	si := &sessionInfo{ID: ag.id, Cmd: ag.cmd, Pid: os.Getpid(), Start: ag.start.Unix(), Exp: ag.exp.Unix(),
 		Only: ag.only, Member: member}
+	if ag.app != nil {
+		si.App, si.Pid = ag.app.Path, ag.root
+	}
 	for p, e := range ag.entries {
 		si.Cached = append(si.Cached, cachedInfo{Name: p, At: e.at.Unix()})
 	}
@@ -278,7 +349,7 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 	if err != nil || !same {
 		return
 	}
-	member := ag.isMember(pid, accepted)
+	member := ag.isMember(pid, accepted) && (ag.app == nil || ag.rootAlive())
 	dec := json.NewDecoder(io.LimitReader(c, maxMessage))
 	enc := json.NewEncoder(c)
 	held := "" // profile whose lock this connection holds after a miss
@@ -309,14 +380,28 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 		case "status": // metadata only; any process of this user may ask
 			rs = response{OK: true, Info: ag.info(member)}
 		case "lock", "end": // dropping the cache only ever makes se-env ask again
-			ag.mu.Lock()
-			ag.wipeAllLocked()
-			ag.mu.Unlock()
 			if rq.Op == "end" {
 				ag.shutdown()
+			} else {
+				ag.wipeAll()
 			}
 			rs.OK = true
+		case "open": // a member may ask; the user decides (Touch ID)
+			if !member || held != "" {
+				break
+			}
+			if rs.OK = ag.open(pid, true); rs.OK {
+				rs.Info = ag.info(member)
+			} else {
+				rs.Denied = true
+			}
 		case "acquire":
+			if ag.app != nil { // the agent decrypts; the client never holds a lock
+				if member && ag.allows(rq.Profile) {
+					rs = ag.acquireApp(pid, rq.Profile)
+				}
+				break
+			}
 			if held != "" || !member || !ag.allows(rq.Profile) || ag.over() || !ag.lock(rq.Profile) {
 				break
 			}
@@ -328,15 +413,15 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 				rs.OK = true
 			}
 		case "put":
-			if !member || !ag.allows(rq.Profile) || len(rq.Sum) != 64 || ag.over() {
+			if !member || ag.app != nil || !ag.allows(rq.Profile) || len(rq.Sum) != 64 || ag.over() {
 				break
 			}
 			if held == rq.Profile { // after a miss: this client decrypted the profile
-				ag.store(rq.Profile, rq.Sum, rq.Data, false)
+				ag.store(rq.Profile, rq.Sum, rq.Data, rq.Key, false)
 				ag.unlock(held)
 				held, rs.OK = "", true
 			} else if held == "" && ag.lock(rq.Profile) { // after a save: refresh only
-				rs.OK = ag.store(rq.Profile, rq.Sum, rq.Data, true)
+				rs.OK = ag.store(rq.Profile, rq.Sum, rq.Data, nil, true)
 				ag.unlock(rq.Profile)
 			}
 		case "forget":
@@ -347,6 +432,7 @@ func (ag *agent) handle(c *net.UnixConn, accepted time.Time) {
 			}
 		}
 		wipe(rq.Data)
+		wipe(rq.Key)
 		if !reply(rs) {
 			return
 		}
@@ -363,8 +449,8 @@ func (ag *agent) lookup(p string) (data []byte, sum string, ok bool) {
 	if e == nil {
 		return nil, "", false
 	}
-	if err != nil || e.sum != sum {
-		wipe(e.data)
+	if err != nil || e.sum != sum || !time.Now().Before(ag.exp) {
+		e.wipe()
 		delete(ag.entries, p)
 		return nil, "", false
 	}
@@ -372,7 +458,7 @@ func (ag *agent) lookup(p string) (data []byte, sum string, ok bool) {
 	// client that took it for one would save over the real profile.
 	data, ok = openSecret(e.data)
 	if !ok {
-		wipe(e.data)
+		e.wipe()
 		delete(ag.entries, p)
 		return nil, "", false
 	}
@@ -381,15 +467,19 @@ func (ag *agent) lookup(p string) (data []byte, sum string, ok bool) {
 
 // store keeps a profile. With refreshOnly it replaces an existing entry and
 // never adds one: a profile enters the cache only after a decryption.
-func (ag *agent) store(p, sum string, data []byte, refreshOnly bool) bool {
+func (ag *agent) store(p, sum string, data, key []byte, refreshOnly bool) bool {
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
+	return ag.storeLocked(p, sum, data, key, refreshOnly)
+}
+
+func (ag *agent) storeLocked(p, sum string, data, key []byte, refreshOnly bool) bool {
 	old := ag.entries[p]
 	if ag.closed || (refreshOnly && old == nil) {
 		return false
 	}
 	if old != nil {
-		wipe(old.data)
+		old.wipe()
 		delete(ag.entries, p)
 	}
 	// What cannot be protected in memory is not kept: se-env asks again.
@@ -397,7 +487,11 @@ func (ag *agent) store(p, sum string, data []byte, refreshOnly bool) bool {
 	if !ok {
 		return false
 	}
-	ag.entries[p] = &cacheEntry{sum: sum, data: sealed, at: time.Now()}
+	var sealedKey []byte
+	if len(key) == fileKeySize {
+		sealedKey, _ = sealSecret(key) // without it, unlock asks once more
+	}
+	ag.entries[p] = &cacheEntry{sum: sum, data: sealed, key: sealedKey, at: time.Now()}
 	return true
 }
 
@@ -405,7 +499,7 @@ func (ag *agent) drop(p string) {
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
 	if e := ag.entries[p]; e != nil {
-		wipe(e.data)
+		e.wipe()
 		delete(ag.entries, p)
 	}
 }

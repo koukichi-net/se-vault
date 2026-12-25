@@ -118,11 +118,12 @@ func (a *app) cmdDestroy(args []string) error {
 	legacyRecipient := filepath.Join(a.home, "recipient.txt") // written by se-env 0.4 and earlier
 	os.RemoveAll(a.vault)
 	os.RemoveAll(a.runDir)
+	os.Remove(a.appsFile())
 	os.Remove(a.identityPath)
 	os.Remove(legacyRecipient)
 	restoreInterrupts()
 	var left []string
-	for _, p := range []string{a.identityPath, legacyRecipient, a.vault, a.runDir} {
+	for _, p := range []string{a.identityPath, legacyRecipient, a.vault, a.runDir, a.appsFile()} {
 		if exists(p) {
 			left = append(left, "  "+p)
 		}

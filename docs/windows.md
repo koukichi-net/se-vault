@@ -222,6 +222,8 @@ This makes attacks harder; **it is not a boundary against malware running as the
 
 Git for Windows' `sh`, cmd, PowerShell, Node.js and Claude Code work inside a session as they are. A program that starts children with `CREATE_BREAKAWAY_FROM_JOB` fails to start them inside a session. Programs that Windows starts on its own are not in the job: a new Windows Terminal window opened from inside a session runs its shells outside it. With Windows Terminal, start `se-env session` inside a tab.
 
+Sessions for applications (`se-env app`) are not available on Windows. `se-env unlock` works inside `se-env session`.
+
 ## 12. Where it works, and what loses the key
 
 - Hello prompts appear only on the desktop of the user signed in at the PC itself. In SSH, only what needs no prompt works (`list`, `ls`, deriving the public key). In Remote Desktop, creating a key and decrypting both fail with `0x80090010` (access denied).

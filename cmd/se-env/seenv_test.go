@@ -43,6 +43,29 @@ func TestMain(m *testing.M) {
 			f.Close()
 		}
 	}
+	// Every Touch ID dialog there would be is a line in <home>/prompts.
+	realText := withText
+	withText = func(a *app, text string, f func() error) error {
+		if p, err := os.OpenFile(filepath.Join(a.home, "prompts"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			fmt.Fprintf(p, "%s\n", strings.ReplaceAll(text, "\n", "|"))
+			p.Close()
+		}
+		if exists(filepath.Join(a.home, "refuse")) { // the user presses Cancel
+			return errors.New("refused")
+		}
+		return realText(a, text, f)
+	}
+	agentEnvNames = append(agentEnvNames, "SE_ENV_TEST_HOME")
+	if script := os.Getenv("SE_ENV_TEST_APP"); script != "" { // an application that runs a script
+		os.Unsetenv("SE_ENV_TEST_APP")
+		cmd := exec.Command(testShell(), "-c", script)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv("SE_ENV_TEST_SLEEP") != "" { // a process that is not in any session
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
@@ -147,7 +170,8 @@ func TestTemplatesRender(t *testing.T) {
 		"Sessions", "Vault", "Completion", "Shell", "Plugin", "Name", "Profile", "Key", "Cmd", "Path",
 		"Prompt", "Label", "Opt", "Value", "ID", "Start", "Expires", "Remaining", "Scope", "Cached",
 		"State", "Created", "Profiles", "Keys", "AtLeast", "Servers", "Phrase", "Seconds", "Paths", "Count", "Updated",
-		"Shown", "Real", "Chain", "Action", "Header", "Target", "Session", "Detail"} {
+		"Shown", "Real", "Chain", "Action", "Header", "Target", "Session", "Detail",
+		"App", "Minutes", "Who"} {
 		data[k] = "X"
 	}
 	b := newBundle()
@@ -234,7 +258,11 @@ func TestDisplayWidth(t *testing.T) {
 const bogusIdentity = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ9Z5\n"
 
 func appAt(home string) *app {
-	return &app{self: filepath.Join(home, "bin", "se-env"), home: home, bin: filepath.Join(home, "bin"),
+	exe, _ := os.Executable()
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	return &app{self: filepath.Join(home, "bin", "se-env"), exe: exe, home: home, bin: filepath.Join(home, "bin"),
 		vault: filepath.Join(home, "vault"), identityPath: filepath.Join(home, "identity.txt"),
 		runDir: filepath.Join(home, "run"), origPath: os.Getenv("PATH"), t: newTranslator()}
 }
@@ -560,8 +588,9 @@ func TestSessionExpires(t *testing.T) {
 	if _, err := fresh(a).load("work"); err == nil {
 		t.Fatal("served after the TTL")
 	}
-	if exists(ag.path) {
-		t.Fatal("socket left after expiry")
+	// The session can be opened again, but holds nothing until then.
+	if got := ag.info(true).Cached; len(got) != 0 {
+		t.Fatalf("cached after the TTL: %+v", got)
 	}
 }
 
@@ -583,7 +612,7 @@ func TestSessionRefusesOutsiders(t *testing.T) {
 	}
 	defer sleeper.Process.Kill()
 	ag := startAgent(t, a, time.Minute, nil, sleeper.Process.Pid)
-	ag.store("work", strings.Repeat("0", 64), []byte("K=dg==\n"), false) // pretend it is cached
+	ag.store("work", strings.Repeat("0", 64), []byte("K=dg==\n"), nil, false) // pretend it is cached
 	t.Setenv("SE_ENV_SESSION", ag.id)
 	if fresh(a).activeSession() != nil {
 		t.Fatal("an outsider was treated as a member")
@@ -591,11 +620,11 @@ func TestSessionRefusesOutsiders(t *testing.T) {
 	for _, rq := range []request{{Op: "acquire", Profile: "work"},
 		{Op: "put", Profile: "work", Sum: strings.Repeat("0", 64), Data: []byte("X=dg==\n")},
 		{Op: "forget", Profile: "work"}} {
-		if rs, err := ask(ag.path, rq, false); err != nil || rs.OK || rs.Hit || len(rs.Data) != 0 {
+		if rs, err := a.ask(ag.path, rq, anyAgent); err != nil || rs.OK || rs.Hit || len(rs.Data) != 0 {
 			t.Errorf("%s from an outsider: %+v %v", rq.Op, rs, err)
 		}
 	}
-	if rs, err := ask(ag.path, request{Op: "status"}, false); err != nil || rs.Info == nil || rs.Info.Member {
+	if rs, err := a.ask(ag.path, request{Op: "status"}, anyAgent); err != nil || rs.Info == nil || rs.Info.Member {
 		t.Errorf("status: %+v %v", rs, err)
 	}
 	if !descendsFrom(os.Getpid(), os.Getppid()) || descendsFrom(os.Getpid(), sleeper.Process.Pid) {
@@ -742,7 +771,7 @@ exit 0`
 	// The same, speaking to the agent directly instead of through se-env.
 	for _, rq := range []request{{Op: "acquire", Profile: "prod"},
 		{Op: "put", Profile: "prod", Sum: strings.Repeat("0", 64), Data: []byte("K=eA==\n")}} {
-		if rs, err := ask(socks[0], rq, false); err != nil || rs.OK || rs.Hit || len(rs.Data) != 0 {
+		if rs, err := a.ask(socks[0], rq, anyAgent); err != nil || rs.OK || rs.Hit || len(rs.Data) != 0 {
 			t.Errorf("%s sent straight to the agent from outside: %+v %v", rq.Op, rs, err)
 		}
 	}

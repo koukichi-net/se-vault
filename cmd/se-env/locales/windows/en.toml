@@ -68,6 +68,8 @@ Sessions (skip Touch ID for a while)
                                 e.g. se-env session --only work -- claude
   session status                same as `cache`
   lock                          drop this session's cache (the next use asks again)
+  unlock                        open the session again after its TTL, or extend it (one Touch ID).
+                                The command keeps running; nothing has to be restarted
 
   How it works: the `se-env session` process keeps the decrypted profiles in its own memory.
   Nothing is written to disk and no key is put in the environment (SE_ENV_SESSION is only the

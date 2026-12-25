@@ -94,11 +94,31 @@ se-env cache                              # this session: expiry, scope, cached 
 se-env cache list                         # every running session on this PC
 se-env cache rm --current | --all | <ID>  # end sessions (user presence)
 se-env lock                               # drop this session's cache; the next use asks again
+se-env unlock                             # open an expired session again, or extend it (user presence once)
 ```
 
 Inside a session, the first decryption of each allowed profile asks for user presence, and later ones are answered from memory until the session ends or expires. The `se-env session` process keeps the decrypted profiles in its own memory, like ssh-agent: nothing is written to disk, no key is put in the environment, and it answers only processes that were started under `<command>` (how this is decided differs by OS; see the OS documents). It also enforces the TTL and `--only` itself, so a program inside the session cannot extend them.
 
+When the TTL passes, `<command>` keeps running and every decryption asks again. `se-env unlock`, run inside the session, opens it for another TTL: you are asked once, and every profile it held is back. Nothing has to be restarted. A program can run `unlock` too, but only your approval opens the session.
+
 **Every program started inside the session can read those secrets without asking you**, and so can anything such a program runs (see [the threat model](docs/design.md#7-threat-model-both-oses)). Keep `--only` narrow, keep the TTL short, and `se-env lock` when you finish.
+
+### Applications: Claude, VS Code and others (macOS)
+
+`se-env session` covers what it starts. A desktop application is started by macOS, so register it instead, once, from any terminal:
+
+```sh
+se-env app add Claude work                       # the Claude app; 1 hour per Touch ID
+se-env app add --ttl 2h "Visual Studio Code" work personal
+se-env app list
+se-env app rm Claude                             # also ends its session
+```
+
+From then on, the first program below the application that needs one of these profiles shows one Touch ID dialog. It opens all registered profiles, and everything started from the application uses them until the TTL (default 1 hour, at most 8). Many requests at the same moment, such as the MCP servers of a new Claude Code session, share that one dialog. When the TTL has passed, the next use asks once more; `se-env unlock` does the same on demand, for example as `! se-env unlock` in Claude Code.
+
+Registering asks once per profile. After you change a profile with `set`, the next use asks once more.
+
+**While the session is open, every program started from the application can read these profiles without asking you**: extensions, integrated terminals, AI agents and whatever they run. This is wider than `se-env session`, so register only the profiles the application needs. `set` and deleting still ask every time, other profiles ask every time, and the session ends when the application quits, the TTL passes, or you run `se-env lock`.
 
 ### Replacing the key
 
@@ -149,6 +169,8 @@ alias ccs='se-env session --only work --ttl 30m -- claude'
 
 Inside a session, **every program started in it — an AI agent included — can use the cached secrets without asking you.** Keep `--only` to the profiles the task needs and the TTL short.
 
+For Claude Code in the Claude app or in VS Code, use [`se-env app add`](#applications-claude-vs-code-and-others-macos) instead of the alias.
+
 ### Tools that read secrets from the environment
 
 Wrap the command with `exec`. For example, a stdio MCP server configured in an AI assistant:
@@ -197,6 +219,8 @@ Use `--name` and `--prefix` for other header formats, for example `se-env header
   vault/<profile>.age      encrypted profile
   vault/<profile>.keys     key-name index (no values)
   vault/<profile>.public   copy of the public values (plaintext, display only)
+  vault/.<id>.bundle       lets an application open its profiles with one approval (encrypted, macOS)
+  apps.json                registered applications (macOS)
   run/<id>.sock            socket of a running session (no secrets on disk)
 ```
 
