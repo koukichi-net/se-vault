@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -197,6 +198,29 @@ func execPath(pid int) string {
 	}
 	return ""
 }
+
+// procExe is the file a process runs, as the kernel knows it (symlinks
+// resolved), like proc_pidpath of libproc. Unlike execPath, the process cannot
+// change it. Empty when it cannot be read.
+func procExe(pid int) string {
+	const callPidInfo, pidPathInfo = 2, 11 // PROC_INFO_CALL_PIDINFO, PROC_PIDPATHINFO
+	buf := make([]byte, 4*1024)            // PROC_PIDPATHINFO_MAXSIZE
+	_, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, callPidInfo, uintptr(pid), pidPathInfo, 0,
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if errno != 0 {
+		return ""
+	}
+	if i := bytes.IndexByte(buf, 0); i > 0 {
+		return string(buf[:i])
+	}
+	return ""
+}
+
+// appSessions: applications can be given a session of their own (appsession.go).
+const appSessions = true
+
+// detach makes a command outlive the process, terminal and process group that start it.
+func detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
 
 // ---- sessions ----------------------------------------------------------------
 

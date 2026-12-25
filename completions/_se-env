@@ -45,7 +45,7 @@ _se-env() {
   done
 
   local -a subcmds c   # not "commands": that would shadow zsh's $commands hash
-  for c in list tree profiles ls set get header exec rm rm-profile session lock cache init rekey destroy help version; do
+  for c in list tree profiles ls set get header exec rm rm-profile session lock unlock app cache init rekey destroy help version; do
     subcmds+=("$c:${_kc_m[comp_cmd_${c//-/_}]:-}")
   done
 
@@ -120,6 +120,22 @@ _se-env() {
       (( ${words[(I)--only]} )) || opts+=("--only:${_kc_m[comp_opt_only]}")
       opts+=("--:${_kc_m[comp_opt_dashdash]}")
       _describe -t session-args 'session argument' opts ;;  # not "options": that tag needs a leading "-"
+    app)
+      if (( CURRENT == 2 )); then
+        local -a sub=("add:${_kc_m[comp_app_add]}" "list:${_kc_m[comp_app_list]}" "rm:${_kc_m[comp_app_rm]}")
+        _describe -t app-commands 'app command' sub
+      elif [[ ${words[2]} == add ]]; then
+        local d_ttl
+        _se_env_d comp_opt_app_ttl; d_ttl=$REPLY
+        shift words
+        (( CURRENT-- ))
+        _arguments \
+          "--ttl[$d_ttl]:ttl:(30m 1h 2h 4h)" \
+          '1:application:{compadd -- /Applications/*.app(N:t:r) ~/Applications/*.app(N:t:r)}' \
+          '*:profile:_se_env_profiles'
+      elif [[ ${words[2]} == rm ]]; then
+        compadd -- /Applications/*.app(N:t:r) ~/Applications/*.app(N:t:r)
+      fi ;;
     cache)
       if (( CURRENT == 2 )); then
         local -a sub=("info:${_kc_m[comp_cache_info]}" "list:${_kc_m[comp_cache_list]}" "rm:${_kc_m[comp_cache_rm]}")

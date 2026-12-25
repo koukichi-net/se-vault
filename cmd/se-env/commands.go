@@ -247,7 +247,13 @@ func (a *app) cmdSet(args []string) error {
 	} else {
 		a.want(a.t.S("auth_target_key", "Profile", p, "Key", k), a.t.S("auth_do_set"))
 	}
-	kv, pub, err := a.loadProfile(p)
+	// The session of an application is for reading: changing a profile asks for
+	// Touch ID. Inside `se-env session` a cached profile can be changed.
+	load := a.loadProfile
+	if a.activeSession() == nil {
+		load = func(p string) (map[string]string, map[string]bool, error) { return a.loadFreshProfile(p, false) }
+	}
+	kv, pub, err := load(p)
 	if err != nil {
 		return err
 	}
@@ -637,7 +643,7 @@ loop:
 	if err := a.requireInit(); err != nil {
 		return err
 	}
-	if a.activeSession() != nil {
+	if s := a.activeSession(); s != nil && !s.expired() {
 		return a.fail("err_in_session")
 	}
 	d, ok := parseTTL(ttl)
@@ -691,12 +697,12 @@ loop:
 }
 
 func (a *app) cmdLock() error {
-	s := a.activeSession()
+	s := a.currentSession(false)
 	if s == nil {
 		fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_no_session"))
 		return nil
 	}
-	if rs, err := ask(s.path, request{Op: "lock"}, true); err != nil || !rs.OK {
+	if rs, err := a.ask(s.path, request{Op: "lock"}, s.kind); err != nil || !rs.OK {
 		return a.fail("err_session_unreachable")
 	}
 	fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_locked"))
@@ -736,7 +742,7 @@ func (a *app) cmdText(si sessionInfo, sep string) string {
 }
 
 func (a *app) cacheInfo() error {
-	s := a.activeSession()
+	s := a.currentSession(false)
 	if s == nil {
 		fmt.Println(a.t.S("cache_outside"))
 		return nil
@@ -757,7 +763,7 @@ func (a *app) cacheList() error {
 		return nil
 	}
 	cur := ""
-	if s := a.activeSession(); s != nil {
+	if s := a.currentSession(false); s != nil {
 		cur = s.id
 	}
 	widths := []int{9, 12, 20, 16, 19}
@@ -815,7 +821,7 @@ func (a *app) cacheRm(args []string) error {
 				add(si)
 			}
 		case "--current":
-			s := a.activeSession()
+			s := a.currentSession(false)
 			if s == nil {
 				return a.fail("err_outside_session")
 			}

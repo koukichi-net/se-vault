@@ -12,7 +12,7 @@ import (
 	"sync"
 )
 
-const version = "0.9.0"
+const version = "0.10.0"
 
 // exitTampered is the exit status when a profile's public values were changed
 // outside se-env. Nothing is run or printed in that case.
@@ -27,6 +27,7 @@ var (
 // app holds resolved paths and the localizer for one invocation.
 type app struct {
 	self, home, bin, vault string
+	exe                    string // the file this process runs: what an application's agent must run too
 	identityPath           string
 	runDir, origPath       string
 	t                      *translator
@@ -66,7 +67,7 @@ func newApp() (*app, error) {
 	if err != nil {
 		self = exe
 	}
-	a := &app{self: self, origPath: os.Getenv("PATH"), t: newTranslator()}
+	a := &app{self: self, exe: self, origPath: os.Getenv("PATH"), t: newTranslator()}
 	// The home is always the directory above the program (<home>/bin/se-env).
 	// It cannot be redirected through the environment.
 	a.home = filepath.Dir(filepath.Dir(self))
@@ -202,6 +203,12 @@ func (a *app) run(args []string) error {
 		return a.cmdSession(rest)
 	case "lock":
 		return a.cmdLock()
+	case "unlock":
+		return a.cmdUnlock(rest)
+	case "app":
+		return a.cmdApp(rest)
+	case "__app-agent":
+		return a.cmdAppAgent(rest)
 	case "cache":
 		return a.cmdCache(rest)
 	case "destroy":
@@ -255,7 +262,7 @@ func (a *app) requireInit() error {
 // checkPerms refuses to work when something se-env trusts could be replaced
 // by another user (unsafePath in sys_*.go says what that means).
 func (a *app) checkPerms() error {
-	paths := []string{a.home, a.bin, a.self, a.identityPath, a.oldIdentityPath(), a.vault, a.runDir}
+	paths := []string{a.home, a.bin, a.self, a.identityPath, a.oldIdentityPath(), a.vault, a.runDir, a.appsFile()}
 	if p := a.pluginPath(); p != "" {
 		paths = append(paths, filepath.Dir(p), p)
 	}

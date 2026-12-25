@@ -373,29 +373,45 @@ func (a *app) snapshot(p string) (ct, pubCopy []byte, err error) {
 
 // decrypt decrypts a profile's ciphertext with the Secure Enclave key (Touch
 // ID). s is the session that will keep the result, or nil; the dialog says so.
-func (a *app) decrypt(ct []byte, s *session) ([]byte, error) {
+// It also returns the age file key, which opens this ciphertext and nothing else.
+func (a *app) decrypt(ct []byte, s *session) (plain, fileKey []byte, err error) {
+	return a.decryptText(ct, a.authReason(s))
+}
+
+// decryptText is decrypt with the text of the dialog given.
+func (a *app) decryptText(ct []byte, text string) (plain, fileKey []byte, err error) {
 	id, err := a.identity()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ids := []age.Identity{id}
 	if old, _ := a.oldIdentity(); old != nil { // a rekey that has not finished (rekey.go)
 		ids = append(ids, old)
 	}
-	var plain []byte
-	err = a.withReason(s, func() (err error) {
-		plain, err = decryptBytes(ct, ids...)
-		return err
-	})
-	if err != nil {
-		// Tell a lost key apart from a cancelled prompt: the vault cannot be
-		// decrypted again then, and saying "cancelled" would hide that.
-		if why := a.keyProblem(); why != "" {
-			return nil, a.fail("err_key_unusable", "Detail", why, "Path", a.identityPath)
-		}
-		return nil, a.fail("err_decrypt_failed")
+	hdr, err := age.ExtractHeader(bytes.NewReader(ct))
+	if err == nil {
+		err = withText(a, text, func() (err error) {
+			fileKey, err = age.DecryptHeader(hdr, ids...)
+			return err
+		})
 	}
-	return plain, nil
+	if err == nil {
+		plain, err = decryptBytes(ct, age.NewInjectedFileKeyIdentity(fileKey))
+	}
+	if err != nil {
+		return nil, nil, a.decryptError()
+	}
+	return plain, fileKey, nil
+}
+
+// decryptError says why the key did not decrypt a profile.
+func (a *app) decryptError() error {
+	// Tell a lost key apart from a cancelled prompt: the vault cannot be
+	// decrypted again then, and saying "cancelled" would hide that.
+	if why := a.keyProblem(); why != "" {
+		return a.fail("err_key_unusable", "Detail", why, "Path", a.identityPath)
+	}
+	return a.fail("err_decrypt_failed")
 }
 
 // keyProblem asks the plugin, which needs no Touch ID for it, whether the key
@@ -447,6 +463,9 @@ func (a *app) loadRaw(p string, useSession, allowUnsafe bool) (*loaded, error) {
 		return &loaded{kv: map[string]string{}, pub: map[string]bool{}}, nil
 	}
 	if s := a.activeSession(); useSession && s != nil {
+		if s.expired() {
+			fmt.Fprintln(os.Stderr, "se-env: "+a.t.S("msg_session_expired"))
+		}
 		for try := 0; try < 3; try++ {
 			// A miss leaves this process holding the profile's lock in the
 			// session until the lease is closed, so parallel callers share
@@ -473,21 +492,25 @@ func (a *app) loadRaw(p string, useSession, allowUnsafe bool) (*loaded, error) {
 				l.close()
 				return ld, err
 			}
-			plain, err := a.decrypt(ct, s)
+			plain, key, err := a.decrypt(ct, s)
 			if err != nil {
 				l.close()
 				return nil, err
 			}
-			l.put(sumHex(ct), plain)
+			l.put(sumHex(ct), plain, key)
 			l.close()
 			return a.parseLoaded(p, plain, pubCopy, allowUnsafe)
+		}
+	} else if useSession { // --only of a session is not widened by the application's
+		if ld, done, err := a.loadFromApp(p, allowUnsafe); done {
+			return ld, err
 		}
 	}
 	ct, pubCopy, err := a.snapshot(p)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := a.decrypt(ct, nil)
+	plain, _, err := a.decrypt(ct, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +740,9 @@ func (a *app) allProfiles() []string {
 
 // authPresence proves presence with the Secure Enclave key itself, never a
 // session: encrypt a random challenge to the key and decrypt it.
-func (a *app) authPresence() bool {
+func (a *app) authPresence() bool { return a.authPresenceText(a.authReason(nil)) }
+
+func (a *app) authPresenceText(text string) bool {
 	l, err := a.identityLine()
 	if err != nil {
 		return false
@@ -736,7 +761,7 @@ func (a *app) authPresence() bool {
 		return false
 	}
 	var got []byte
-	err = a.withReason(nil, func() (err error) {
+	err = withText(a, text, func() (err error) {
 		got, err = decryptBytes(ct, id)
 		return err
 	})

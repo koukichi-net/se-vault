@@ -145,6 +145,8 @@ sequenceDiagram
 | `vault/<profile>.public` | Copy of the profile's public values (§3), for display. Present only when the profile has public values | **Plaintext**. Only values saved with `--public` |
 | `vault/.<profile>.lock` | Empty lock file, so two commands never rewrite the same profile at once | No |
 | `run/<id>.sock` | AF_UNIX socket of a running session (§5) | No. Nothing secret is written to disk |
+| `apps.json` | Registered applications: path, profiles, TTL (§5, macOS) | No |
+| `vault/.<id>.bundle` | File keys of an application's profiles (§5, macOS) | Encrypted to the same key as the profiles |
 
 The public key is derived from `identity.txt` every time se-env encrypts, by asking the plugin. This needs no user presence.
 
@@ -264,7 +266,7 @@ The `se-env session` process stays alive while `<command>` runs and acts as an *
    - hands the agent the plaintext and the SHA-256 of the `vault/<profile>.age` it decrypted.
 4. Later requests are answered from memory. Each time, the agent hashes the current `vault/<profile>.age`. If the file changed, the agent wipes its copy and se-env decrypts again with the key. `set` through se-env updates what is already cached; it never adds a profile this session has not decrypted.
 5. The TTL and scope live in the agent and cannot be changed once the session has started.
-   - `--ttl` (default 30 minutes, at most 24 hours) counts real time, including time the PC is asleep. When it expires, the agent wipes its memory and removes the socket.
+   - `--ttl` (default 30 minutes, at most 24 hours) counts real time, including time the PC is asleep. When it expires, the agent wipes the decrypted profiles and answers no request for one. `se-env unlock` opens the session again (below).
    - `--only` is checked by the agent on every request. Other profiles ask for user presence every time.
 6. The cache also ends when:
    - `<command>` exits (the agent wipes its memory and exits)
@@ -273,6 +275,28 @@ The `se-env session` process stays alive while `<command>` runs and acts as an *
    - the agent is killed (its memory goes with it; se-env removes the stale socket when it next finds it)
 
 `se-env cache list` works outside a session too. Any process of the same user can ask an agent for its metadata (ID, command, start, expiry, scope, cached profile names) or tell it to drop its cache. Neither reveals a value, and dropping the cache only makes se-env ask for user presence again.
+
+### Opening a session again
+
+`se-env unlock` asks the agent to open the session for another TTL. The agent does not take the caller's word for anything: it uses the key itself, which asks for user presence, and only then sets the new expiry. The scope and the length of the TTL stay as they were.
+
+Every use of the key asks once, and every profile is a file of its own. To need only one approval, the agent keeps a **bundle** when it wipes its memory: the age file keys of the profiles it held, encrypted to the public key from `identity.txt`. Decrypting the bundle is one use of the key, and the file keys then open the profiles. A file key opens only the ciphertext it was made for, which age verifies through the header MAC, so a profile that changed in the meantime, or a forged bundle, leads to a normal decryption with its own prompt.
+
+### Sessions for applications (macOS)
+
+An application started by the OS is not below any `se-env session`. `se-env app add` registers it with its profiles and TTL, after user presence. When se-env runs below a registered application and needs one of those profiles:
+
+1. se-env walks up its own ancestors in the kernel's process table and looks for a process that runs the program of a registered application. The outermost one is the root of the session.
+2. If there is no agent for that process yet, se-env starts one. The agent is a separate process with a minimal environment that serves only descendants of that one running process, identified by process ID and start time. A second instance of the application, or the same one after a restart, has its own session and its own prompt.
+3. The agent decrypts all registered profiles itself, with one prompt through a bundle kept in `vault`. Requests that arrive meanwhile wait and share the outcome, a refusal included. After a refusal, automatic requests are refused for 10 seconds without a prompt.
+4. The dialog names the application, its path, all profiles and the expiry. Its text comes from the agent, not from the program that asks.
+
+Compared with the agent of `se-env session`:
+
+- se-env accepts a socket as the application's agent only if the listening process runs the same se-env program file. The agent is not its ancestor, so it never hands that agent a plaintext.
+- The session only reads. `set` always decrypts with the key.
+- `--ttl` is at most 8 hours. The session also ends when the application's process is gone.
+- Inside `se-env session`, only that session is used, so `--only` is not widened by an application's registration.
 
 ## 6. Presence checks for deleting
 
@@ -302,7 +326,7 @@ What is specific to each OS is in §10 of the [macOS](macos.md) document and §1
 - Other PCs and other users: the key is bound to the PC, and only you can write to the files in the home; se-env stops otherwise.
 - Unattended use outside a session: a process running as you can start se-env, but every decryption shows an OS prompt that you can refuse.
 - Processes outside a session: the session cache is in the agent's memory and is handed only to members of the session. There is no key in the environment and no cache file, so reading other processes' environments or the files in `run` yields nothing.
-- Session limits: the TTL and `--only` live in the agent. A process in the session cannot extend or widen them.
+- Session limits: the TTL and `--only` live in the agent. A process in the session cannot extend or widen them without your user presence.
 - Tampering with ciphertext: age detects changes to the header and the payload; a modified file fails to decrypt.
 - Swapping the public key: a profile's only recipient is the key derived from `identity.txt`. Adding files cannot add recipients.
 - Where a secret is sent: public values such as URLs reach commands only from the encrypted profile, never from the plaintext copy, so editing the copy cannot redirect a token. The edit is found at the next decryption, and se-env reports it, runs nothing, and exits with status 3 (§3).
@@ -311,6 +335,7 @@ What is specific to each OS is in §10 of the [macOS](macos.md) document and §1
 ### Not protected, or limits
 
 - Inside a session: every member of the session can read the cached profiles without asking, and can change them with `set`. That is what a session is for, and it includes the tools and agents you start there and anything they run. Keep `--only` to the profiles you need, keep the TTL short, and run `se-env lock` or `cache rm` when you are done.
+- Sessions for applications are wider than `se-env session`: members are all descendants of the application, such as every extension of an editor, its integrated terminals, and AI agents with the commands they run. Register only what the application needs. `apps.json` is not authenticated: a program running as you can add a profile or an application to it, which shows in the dialog at the next prompt. Read the profiles and the path there.
 - Getting into a session: a program running as you cannot get in by claiming to belong. It can, however, try to get a program inside the session to start it (for example by changing a script or configuration file that program runs), or get into a process of the session. A session limits who can read the cache; it is not a sandbox.
 - After a value is handed over: once a command has a value, it and anything it starts can read it, log it, or send it elsewhere.
 - The environment of a running command: a value that `exec` puts in a command's environment can be read by anything running as you, without a prompt, for as long as that command runs. A session does not change this: it keeps the session's cache out of the environment, not the values that `exec` hands to a command. Keep commands that hold secrets short-lived where you can. `header` hands a value over through standard output.

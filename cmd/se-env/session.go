@@ -16,9 +16,13 @@ import (
 // session by looking at the connecting process, not at what it sends.
 
 type session struct {
+	a        *app
 	id, path string
 	info     sessionInfo
+	kind     agentKind
 }
+
+func (s *session) expired() bool { return time.Now().Unix() >= s.info.Exp }
 
 type agentConn struct {
 	c   net.Conn
@@ -26,13 +30,21 @@ type agentConn struct {
 	dec *json.Decoder
 }
 
+// agentKind says which process a client expects behind a socket.
+type agentKind int
+
+const (
+	anyAgent agentKind = iota // only metadata is asked for
+	ownAgent                  // the agent of this process's session: an ancestor
+	appAgent                  // the agent of an application's session: a process running this same se-env
+)
+
 var errNotAgent = errors.New("socket is not served by this session's agent")
 
 // dialAgent connects to an agent socket. The listening process must run as
-// this user. With ownAgent it must also be an ancestor of this process, which
-// the agent of this process's session always is: a look-alike socket put in
-// its place by another program is never asked for, or handed, a profile.
-func dialAgent(path string, ownAgent bool) (*agentConn, error) {
+// this user, and be what want says: a look-alike socket put in its place by
+// another program is never asked for, or handed, a profile.
+func (a *app) dialAgent(path string, want agentKind) (*agentConn, error) {
 	c, err := net.DialTimeout("unix", path, 2*time.Second)
 	if err != nil {
 		return nil, err
@@ -43,7 +55,16 @@ func dialAgent(path string, ownAgent bool) (*agentConn, error) {
 		return nil, errNotAgent
 	}
 	same, pid, err := peerOf(uc)
-	if err != nil || !same || (ownAgent && !descendsFrom(os.Getpid(), pid)) {
+	switch {
+	case err != nil || !same:
+		ok = false
+	case want == ownAgent:
+		ok = descendsFrom(os.Getpid(), pid)
+	case want == appAgent:
+		exe := procExe(pid)
+		ok = exe != "" && exe == a.exe
+	}
+	if !ok {
 		c.Close()
 		return nil, errNotAgent
 	}
@@ -66,11 +87,11 @@ func (ac *agentConn) call(rq request, wait time.Duration) (response, error) {
 	return rs, err
 }
 
-// ask opens a connection for a single request (see dialAgent for ownAgent).
+// ask opens a connection for a single request (see dialAgent for want).
 // Answers from an agent that is not this process's own are only ever used
 // for display and are cleaned first.
-func ask(path string, rq request, ownAgent bool) (response, error) {
-	ac, err := dialAgent(path, ownAgent)
+func (a *app) ask(path string, rq request, want agentKind) (response, error) {
+	ac, err := a.dialAgent(path, want)
 	if err != nil {
 		return response{}, err
 	}
@@ -85,6 +106,7 @@ func ask(path string, rq request, ownAgent bool) (response, error) {
 // cleanInfo makes session metadata safe to print.
 func cleanInfo(si *sessionInfo) {
 	si.Cmd = printable(si.Cmd)
+	si.App = showValue(si.App)
 	var only []string
 	for _, p := range si.Only {
 		if reProfile.MatchString(p) {
@@ -113,11 +135,11 @@ func (a *app) activeSession() *session {
 		return nil
 	}
 	path := a.sockPath(id)
-	rs, err := ask(path, request{Op: "status"}, true)
+	rs, err := a.ask(path, request{Op: "status"}, ownAgent)
 	if err != nil || !rs.OK || rs.Info == nil || rs.Info.ID != id || !rs.Info.Member {
 		return nil
 	}
-	a.sess = &session{id: id, path: path, info: *rs.Info}
+	a.sess = &session{a: a, id: id, path: path, info: *rs.Info, kind: ownAgent}
 	return a.sess
 }
 
@@ -134,7 +156,7 @@ type lease struct {
 // acquire asks the session for a profile. nil means the session does not
 // cover it (outside --only, expired, gone): decrypt as if there were none.
 func (s *session) acquire(p string) *lease {
-	ac, err := dialAgent(s.path, true)
+	ac, err := s.a.dialAgent(s.path, s.kind)
 	if err != nil {
 		return nil
 	}
@@ -146,9 +168,10 @@ func (s *session) acquire(p string) *lease {
 	return &lease{ac: ac, profile: p, hit: rs.Hit, sum: rs.Sum, data: rs.Data}
 }
 
-// put hands a freshly decrypted profile to the session and releases the lock.
-func (l *lease) put(sum string, plain []byte) {
-	_, _ = l.ac.call(request{Op: "put", Profile: l.profile, Sum: sum, Data: plain}, idleTimeout)
+// put hands a freshly decrypted profile, and the file key of its ciphertext,
+// to the session and releases the lock.
+func (l *lease) put(sum string, plain, fileKey []byte) {
+	_, _ = l.ac.call(request{Op: "put", Profile: l.profile, Sum: sum, Data: plain, Key: fileKey}, idleTimeout)
 }
 
 func (l *lease) close() {
@@ -158,10 +181,10 @@ func (l *lease) close() {
 
 // refresh replaces a profile the session already holds (after a save).
 func (s *session) refresh(p, sum string, plain []byte) {
-	_, _ = ask(s.path, request{Op: "put", Profile: p, Sum: sum, Data: plain}, true)
+	_, _ = s.a.ask(s.path, request{Op: "put", Profile: p, Sum: sum, Data: plain}, s.kind)
 }
 
-func (s *session) forget(p string) { _, _ = ask(s.path, request{Op: "forget", Profile: p}, true) }
+func (s *session) forget(p string) { _, _ = s.a.ask(s.path, request{Op: "forget", Profile: p}, s.kind) }
 
 // ---- all sessions of this user (for `cache list` / `cache rm`) ----------------
 
@@ -175,7 +198,7 @@ func (a *app) sessions() []sessionInfo {
 		if !reSession.MatchString(id) {
 			continue
 		}
-		rs, err := ask(path, request{Op: "status"}, false)
+		rs, err := a.ask(path, request{Op: "status"}, anyAgent)
 		if err != nil {
 			if isConnRefused(err) {
 				os.Remove(path)
@@ -196,7 +219,7 @@ func (a *app) sessions() []sessionInfo {
 }
 
 // endSession tells an agent to wipe its cache and stop.
-func (a *app) endSession(id string) { _, _ = ask(a.sockPath(id), request{Op: "end"}, false) }
+func (a *app) endSession(id string) { _, _ = a.ask(a.sockPath(id), request{Op: "end"}, anyAgent) }
 
 // ---- presentation helpers ------------------------------------------------------
 

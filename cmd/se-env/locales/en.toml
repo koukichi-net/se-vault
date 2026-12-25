@@ -70,6 +70,8 @@ Sessions (skip Touch ID for a while)
                                 e.g. se-env session --only work -- zsh
   session status                same as `cache`
   lock                          drop this session's cache (the next use asks again)
+  unlock                        open the session again after its TTL, or extend it (one Touch ID).
+                                The command keeps running; nothing has to be restarted
 
   How it works: the `se-env session` process keeps the decrypted profiles in its own memory.
   Nothing is written to disk and no key is put in the environment (SE_ENV_SESSION is only the
@@ -79,6 +81,19 @@ Sessions (skip Touch ID for a while)
   (e.g. several commands starting at once) share one Touch ID. Caution: every program started
   under cmd can read the cached values without asking — including any tool or agent started
   in it. Keep --only narrow and the TTL short.
+
+Applications (one Touch ID for everything started from Claude, VS Code, ...)
+  app add [--ttl 1h] <app> <profile>...
+                                register an application. The first use of one of the profiles below
+                                it asks for Touch ID once and opens all of them for the TTL (default
+                                1h, at most 8h). After that, the next use, or `unlock`, asks again
+                                e.g. se-env app add Claude work
+                                     se-env app add "Visual Studio Code" work
+  app list                      registered applications
+  app rm <app>                  remove an application and end its session
+  Caution: while the session is open, every program started from the application can read these
+  profiles without asking: extensions, integrated terminals and AI agents included. `set` and
+  deleting still ask. The session ends when the application quits.
 
 Session caches
   cache                         this session: ID, command, expiry, scope, cached profiles
@@ -379,3 +394,30 @@ comp_tag_key = "key"
 comp_tag_cache = "session"
 comp_session_desc = "{{.Cmd}} scope {{.Scope}}"
 
+# ---- Sessions of applications, unlock ----
+err_unlock_no_session = "There is no session to open here. In an application, register it first: se-env app add <app> <profile>... In a shell, start one with se-env session"
+err_apps_file = "{{.Path}} cannot be read. Fix it, or delete it and register the applications again"
+err_app_unsupported = "Sessions for applications are available on macOS only"
+err_app_not_found = "Application not found: {{.Name}} (give its name, such as Claude, or the path of the .app)"
+err_app_not_registered = "'{{.Name}}' matches {{.Count}} registered applications (see se-env app list)"
+err_invalid_app_ttl = "Invalid --ttl value: {{.Value}} (examples: 30m, 1h; at most 8h for an application)"
+usage_unlock = "Usage: se-env unlock   (no options)"
+usage_app = "Usage: se-env app [list | add [--ttl 1h] <app> <profile>... | rm <app>]"
+auth_target_session = "this session (nothing is decrypted now)"
+auth_do_unlock = "open the session again (se-env unlock)"
+auth_do_open_app = "open the session of the application {{.App}} ({{.Path}})"
+auth_do_app_add = "register the application {{.App}} ({{.Path}}): from now on one approval lets everything it starts read them for {{.Minutes}} minutes"
+auth_reason_open = "After approval: every program started from {{.Who}} can use this session without Touch ID until {{.Expires}}"
+msg_session_expired = "The session has expired. To open it again: se-env unlock"
+msg_unlocked = "The session is open until {{.Expires}} (profiles: {{.Scope}})"
+msg_app_add_prompts = "Touch ID is asked for {{.Count}} times, once per profile, only for this registration. Later one is enough for all of them"
+msg_app_added = "Registered: {{.App}} ({{.Path}}), profiles {{.Scope}}, {{.Minutes}} minutes per Touch ID. Every program started from this application can read them while its session is open"
+msg_app_removed = "Removed: {{.App}}. Its session has ended, and every decryption asks for Touch ID again"
+app_none = "No application is registered (se-env app add <app> <profile>...)"
+app_item = "{{.App}}  ({{.Path}})  profiles {{.Scope}}, {{.Minutes}} minutes per Touch ID"
+comp_cmd_unlock = "Open the session again, or extend it (Touch ID)"
+comp_cmd_app = "Applications whose programs share one Touch ID (add / list / rm)"
+comp_app_add = "Register an application (Touch ID)"
+comp_app_list = "List the registered applications"
+comp_app_rm = "Remove an application and end its session"
+comp_opt_app_ttl = "Time one Touch ID is valid for (default 1h, at most 8h)"
